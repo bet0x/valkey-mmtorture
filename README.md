@@ -83,19 +83,31 @@ To also append the progress lines to a file, set `MMTORTURE_LOG=/path/to/file`.
 | `--converge-timeout S` | 120 | Seconds to wait for equal digests after the load |
 | `--faults` | off | Cause faults during the load |
 | `--fault-interval S` | 15 | Seconds between two faults |
-| `--fault-kinds LIST` | `kill,link,sleep,bgsave` | The faults to use |
-| `--only LIST` | all | Send only these chaos write commands. `MULTI` and `EVAL` are toggles. |
+| `--fault-kinds LIST` | `kill,link,sleep,bgsave` | The faults to use. `fullsync` is also available. |
+| `--prefill-mb N` | 0 | Write about N MB to all nodes before the load. See [Faults](#faults). |
+| `--only LIST` | all | Send only these chaos write commands. `MULTI` and `EVAL` are toggles. See [Select commands](#select-commands). |
 | `--hll-reads` | off | Also send `PFCOUNT` to chaos HyperLogLog keys |
 | `--seed N` | time | Seed of the random generator |
 | `--server-args "..."` | none | More `valkey-server` arguments for each node |
 | `--out DIR` | `runs/` | Output directory |
 | `--keep` | off | Do not stop the nodes at the end |
 
+### Select commands
+
 To find which commands cause a divergence, send only some of them and no model keys:
 
 ```
 python3 mmtorture.py --topology mesh --duration 20 --model-ratio 0 --only RPUSH,RENAME
 ```
+
+`--only` uses the command name, for example `PEXPIRE` or `XGROUP`. Some generators make more than one command, for
+example `EXPIRE`, `PEXPIRE` and `EXPIREAT`. The harness keeps only the commands in the list. Reads are off with `--only`.
+
+Some commands have more rules:
+
+- `FLUSHALL` runs only if `--only` has it. Then the harness sets `--model-ratio` to 0.
+- `FLUSHDB` and `SWAPDB` use db 0 only with `--only` and `--model-ratio 0`. Else they use db 1 to 3.
+- `FUNCTION FLUSH` runs only with `--only` and `--model-ratio 0`, because the model keys use a function library.
 
 `--hll-reads` is off by default. `PFCOUNT` writes a cached count into the HyperLogLog string. The cache goes to plain
 replicas but not to MM peers. Thus the raw bytes and `DEBUG DIGEST` of the peers can differ while the registers are
@@ -112,14 +124,15 @@ of the writes. The harness records each write that the server accepts and calcul
 
 | Family | Writes | Expected value |
 |---|---|---|
-| Counters | `INCR`, `INCRBY`, `DECR`, `DECRBY` | The sum of the accepted writes |
+| Counters | `INCR`, `INCRBY`, `DECR`, `DECRBY`, `INCREX ... BYINT` | The sum of the accepted writes |
 | Hash fields | `HINCRBY` | The sum for each field |
 | Sets | `SADD` | The union of the members |
 | Lists | `RPUSH` of unique elements | The same elements, in any order, no duplicates |
-| Sorted sets | `ZINCRBY` | The sum of the increments for each member |
+| Sorted sets | `ZINCRBY`, `ZADD INCR` | The sum of the increments for each member |
 | Streams | `XADD *` | The same entries, no duplicates |
 | HyperLogLog | `PFADD` of unique elements | `PFCOUNT` within `--hll-tol` of the true count |
 | Strings | `APPEND` of unique tokens | The same tokens, no duplicates |
+| Functions | `FCALL mmt_m`: `INCRBY` of a counter key and `SADD` of a unique token to a set key | As counters and sets |
 
 A write that returns an error did not change the data, so the harness does not count it. If the connection closes
 before the reply comes, the result is unknown. The check then accepts both results.
@@ -129,23 +142,61 @@ before the reply comes, the result is unknown. The check then accepts both resul
 The chaos keys are `c:<type>:<n>`, a few hundred keys in all. They get commands that do not commute, so the harness
 cannot calculate their value. It only checks that all nodes have the same value at the end. The commands include:
 
-- strings: `SET` with its options, `GETSET`, `GETDEL`, `GETEX`, `SETRANGE`, `APPEND`, `SETBIT`, `BITFIELD`, `MSET`,
-  `MSETNX`, `INCRBYFLOAT`
-- keys: `DEL`, `UNLINK`, the `EXPIRE` family, `PERSIST`, `RENAME`, `RENAMENX`, `COPY`, `SORT ... STORE`
-- hashes, lists, sets, sorted sets, streams with consumer groups, HyperLogLog, `GEOADD`
+- strings: `SET` with its options, `GETSET`, `GETDEL`, `GETEX`, `SETRANGE`, `APPEND`, `SETBIT`, `BITFIELD`, `BITOP`,
+  `MSET`, `MSETNX`, `MSETEX`, `SETEX`, `PSETEX`, `SETNX`, `INCR`, `DECR`, `INCRBYFLOAT`, `INCREX`, `DELEX`, `DELIFEQ`
+- keys: `DEL`, `UNLINK`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `PERSIST`, `RENAME`, `RENAMENX`, `COPY` (also
+  with `DB`), `MOVE`, `SWAPDB`, `FLUSHDB`, `FLUSHALL`, `RESTORE` (see below), `SORT ... STORE`
+- hashes: `HSET`, `HMSET`, `HSETNX`, `HDEL`, `HGETDEL`, `HINCRBY`, `HINCRBYFLOAT`, and the field TTL commands `HEXPIRE`,
+  `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HPERSIST`, `HGETEX`, `HSETEX`
+- lists: `LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP`, `LMPOP`, `LSET`, `LINSERT`, `LREM`, `LTRIM`, `LMOVE`,
+  `RPOPLPUSH`, and the blocking pops `BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BRPOPLPUSH`
+- sets: `SADD`, `SREM`, `SMOVE`, `SPOP`, `SINTERSTORE`, `SUNIONSTORE`, `SDIFFSTORE`
+- sorted sets: `ZADD` with its options, `ZREM`, `ZPOPMIN`, `ZPOPMAX`, `ZMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`,
+  `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, `ZRANGESTORE`
+- streams: `XADD`, `XDEL`, `XDELEX`, `XTRIM`, `XSETID`, `XGROUP` (`CREATE`, `DESTROY`, `SETID`, `CREATECONSUMER`,
+  `DELCONSUMER`), `XREADGROUP`, `XACK`, `XACKDEL`, `XCLAIM`, `XAUTOCLAIM`
+- path hashes: `PHSET`, `PHMSET`, `PHDEL`, `PHPATHDEL`
+- HyperLogLog: `PFADD`, `PFMERGE`
+- geo: `GEOADD`, `GEOSEARCHSTORE`, `GEORADIUS` and `GEORADIUSBYMEMBER` with `STORE` or `STOREDIST`
 - `MULTI`/`EXEC` with 2 to 5 writes, and `EVAL` of a script with 2 writes
-- reads: `GET`, `HGETALL`, `LRANGE`, `ZRANGE`, `XRANGE`, `SCAN`
+- `FCALL` of a function with 2 or 3 writes, and `FUNCTION` (`LOAD REPLACE`, `RESTORE ... REPLACE`, `DELETE`, `FLUSH`)
+- reads: `GET`, `HGETALL`, `LRANGE`, `ZRANGE`, `XRANGE`, `PHGETALL`, `SCAN`
 
 About 4% of the commands use a key of another type, to cause type conflicts.
 
+The blocking pops use a timeout of 5 to 20 ms, so a worker does not stop for a long time. A blocked client can get an
+element that a peer pushed.
+
+`RESTORE` sends `DUMP` of a chaos key in the same op, and keeps the payload. A later `RESTORE` writes a payload to a key
+of the same type. It uses `REPLACE` or not, and a relative TTL or an `ABSTTL`. Some `RESTORE` commands also have
+`IDLETIME` or `FREQ`.
+
+### Databases
+
+The chaos keys and the model keys are in db 0. `MOVE` and `COPY ... DB` move chaos keys to db 1, 2 and 3, and `MOVE`
+also moves them back. `FLUSHDB` uses db 1 to 3. Thus the model keys stay correct. The key diff reads db 0 to 3.
+
+`SWAPDB` does not replicate between MM nodes. The server refuses it with `MMNOREPL`, also in `MULTI`, and the harness
+counts this error as expected.
+
+### Functions
+
+At the start, the harness loads two libraries on node a: `mmtm` (for the model keys) and `mmt` (for the chaos keys).
+MM replicates `FUNCTION LOAD`, so the harness waits until all nodes have the libraries. If they do not come in 15
+seconds, the harness loads them on each node. During the load, `FUNCTION` ops change only the library `mmt`, except
+`FUNCTION FLUSH`. `FCALL` of a function that a `FUNCTION DELETE` removed gives `Function not found`, an expected error.
+
 ### Errors
 
-On chaos keys, errors such as `WRONGTYPE`, `no such key`, `NOGROUP` and `not an integer` are expected. All other errors
-are unexpected and fail the run, for example:
+On chaos keys, the harness expects errors such as `WRONGTYPE`, `no such key`, `NOGROUP`, `BUSYKEY` and
+`not an integer`. All other errors fail the run, for example:
 
 - any error on a model key
-- an error that names MM, replay, clock or multi-master
+- an error that names MM, replay, clock or multi-master (but the harness expects `MMNOREPL` of `SWAPDB`)
 - a closed connection
+
+With `--faults`, `LOADING`, `MASTERDOWN` and `Function not found` count as fault errors. A node that restarts has no
+data and no functions until its full sync ends.
 
 ## Checks
 
@@ -156,14 +207,16 @@ are unexpected and fail the run, for example:
 3. **Model keys.** The harness compares the value on each node with the expected value. With `kill` faults this check
    only warns. The nodes have no persistence, so a node that the harness kills loses the writes that it accepted but
    did not send yet.
-4. **Key diff.** The harness reads all keys of all nodes with `SCAN`, and compares `TYPE` and `DEBUG DIGEST-VALUE`. It
-   checks a key that differs up to 3 more times, because a key can expire between two reads. Then it writes the first
-   20 elements and the `PTTL` of the key on each node. HyperLogLog keys with equal registers (`PFDEBUG GETREG`) that
-   differ only in the cached count do not fail the run.
-5. **Logs.** The harness counts the lines with `WATCHDOG`, `crashed`, `Assertion`, `panic`, `MASTER aborted`,
-   `Unexpected` or `divergence` in the log of each node. To find event loop stalls, each node starts with
+4. **Key diff.** The harness reads all keys of db 0 to 3 of all nodes with `SCAN`, and compares `TYPE` and
+   `DEBUG DIGEST-VALUE`. It checks a key that differs up to 3 more times, because a key can expire between two reads.
+   Then it writes the first 20 elements and the `PTTL` of the key on each node. A hash field with a TTL shows as
+   `value@<expire time in ms>`. A path hash shows as (path, field, value). A key outside db 0 shows as `<db>/<key>`.
+   HyperLogLog keys with equal registers (`PFDEBUG GETREG`) that differ only in the cached count do not fail the run.
+5. **Functions.** All nodes must have the same libraries and code (`FUNCTION LIST WITHCODE`) in 30 seconds.
+6. **Logs.** The harness counts the lines with `WATCHDOG`, `crashed`, `Assertion`, `panic`, `MASTER aborted`,
+   `Unexpected`, `divergence` or `digests are different` in the log of each node. To find event loop stalls, each node starts with
    `--watchdog-period 1000`. A `WATCHDOG` line during a fault on that node does not count.
-6. **Errors.** See [Errors](#errors).
+7. **Errors.** See [Errors](#errors).
 
 The key diff runs before the model check, because the `PFCOUNT` of the model check writes the HyperLogLog cache.
 
@@ -177,13 +230,27 @@ With `--faults`, the harness causes one fault every `--fault-interval` seconds d
 | `link` | `CLIENT KILL TYPE master` or `TYPE replica` on a node |
 | `sleep` | `DEBUG SLEEP 2` on a node |
 | `bgsave` | `BGSAVE` on a node |
+| `fullsync` | A full sync of a node, in one of two modes. `wipe`: `kill -9`, remove the data files of the node (not `mm-node.local`), then a start with the same port and links. `relink`: `REPLICAOF REMOVE` and `REPLICAOF ADD` of one upstream. The node keeps its data, so the full sync merges the data. The `tester` topology has no `ADD` links, so it uses only `wipe`. The fault waits until `sync_full` of the nodes increases. |
+
+`--prefill-mb N` writes about N MB before the load, split over all nodes. It sends strings of 1000 bytes (`MSET`) and
+hashes of 8 fields (`HSET`) in pipelines. The keys are `f:<node>:<n>` and `f:h:<node>:<n>`. The harness waits until the
+nodes converge, then starts the load. The key diff also compares these keys. Use `--prefill-mb` with `fullsync` to test
+a full sync of a large dataset. `DEBUG POPULATE` is not used, because it does not replicate.
+
+A `wipe` and a `kill` can lose writes that the node accepted but did not send. Thus with these faults the model check
+only warns.
 
 Without `--rate`, a long run with faults can make a dataset of several GB. Then the full syncs after each `kill` take a
 long time. Use `--rate` to keep the dataset small.
 
 ## Limits
 
-- Not covered: `FUNCTION`, persistence, restart with data, cluster mode.
+- Not covered: persistence, restart with data, cluster mode.
+- Not sent: the internal MM commands (`MMNEXTID`, `MMOP`, `MMFOLD`, `MVCCXADD`, `MVCCRESTORE`, `LISTOP`,
+  `RESTORE-ASKING`). Also not sent: `MIGRATE` and `CLUSTER FLUSHSLOT`, because they need cluster mode or a second
+  server.
+- Consumer group state (`XGROUP`, `XACK`, `XCLAIM`, `XAUTOCLAIM`, the pending entries) is local to each node in MM.
+  The harness sends these commands, but only the entries of the stream must be equal.
 - The harness uses about one CPU core for each node. The probe times include the scheduling delay of the harness host.
 
 ## License

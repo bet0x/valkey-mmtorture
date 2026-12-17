@@ -147,7 +147,9 @@ EXPECTED_ERR = re.compile(
     r'|ERR value is not a valid float|ERR hash value is not|ERR increment or decrement would overflow'
     r'|ERR resulting score is not a number|ERR The XGROUP subcommand requires|ERR source and destination objects'
     r'|ERR string exceeds|ERR bit offset|ERR increment would produce NaN|ERR bit is not an integer'
-    r'|ERR Number of keys can\'t be greater)')
+    r'|ERR Number of keys can\'t be greater|BUSYKEY|ERR Function not found|ERR Library not found'
+    r'|ERR The ID specified in XSETID|ERR The entries_added specified in XSETID|ERR could not decode requested zset member|ERR member \S+ does not exist'
+    r'|ERR DB index is out of range)')
 BAD_ERR = re.compile(r'\bMM\w*|(?i:replay|clock|multi-?master|connection closed)')
 
 
@@ -162,11 +164,11 @@ def err_prefix(msg):
 
 def classify(msg, family):
     """Classify an error reply as expected, fault or unexpected."""
-    if BAD_ERR.search(msg):
+    if BAD_ERR.search(msg) and not msg.startswith('MMNOREPL swapdb'):
         return 'unexpected'
-    if FAULTS_ON and msg.startswith(('LOADING', 'MASTERDOWN')):
+    if FAULTS_ON and msg.startswith(('LOADING', 'MASTERDOWN', 'ERR Function not found')):
         return 'fault'
-    if family == 'chaos' and EXPECTED_ERR.match(msg):
+    if family == 'chaos' and (EXPECTED_ERR.match(msg) or msg.startswith('MMNOREPL swapdb')):
         return 'expected'
     return 'unexpected'
 
@@ -209,22 +211,53 @@ class Model:
 
 
 class Op:
-    __slots__ = ('name', 'cmds', 'multi', 'family', 'items', 'cb')
+    __slots__ = ('name', 'cmds', 'multi', 'family', 'items', 'cb', 'ri')
 
-    def __init__(self, name, cmds, multi=False, family='chaos', items=None, cb=None):
+    def __init__(self, name, cmds, multi=False, family='chaos', items=None, cb=None, ri=0):
         self.name = name
         self.cmds = cmds
         self.multi = multi
         self.family = family
         self.items = items
         self.cb = cb
+        self.ri = ri
 
     def ncmds(self):
         return len(self.cmds) + (2 if self.multi else 0)
 
 
-MODEL_FAMS = ['c', 'h', 's', 'l', 'z', 'x', 'p', 'a']
-CTYPES = ['s', 'h', 'l', 'e', 'z', 'x', 'p', 'g']
+class Seq:
+    """Commands of one chaos op that go one after the other, not in MULTI. The callback gets the reply at index ri."""
+    __slots__ = ('name', 'cmds', 'cb', 'ri')
+
+    def __init__(self, name, cmds, cb=None, ri=0):
+        self.name = name
+        self.cmds = cmds
+        self.cb = cb
+        self.ri = ri
+
+
+def op_name(x):
+    if isinstance(x, Seq):
+        return x.name
+    return (x[0] if isinstance(x, tuple) else x)[0]
+
+
+MODEL_FAMS = ['c', 'h', 's', 'l', 'z', 'x', 'p', 'a', 'f']
+CTYPES = ['s', 'h', 'l', 'e', 'z', 'x', 'p', 'g', 'y']
+NDB = 4
+PATHS = ['/a', '/a/b', '/a/b/c', '/a/c', '/b', '/b/x', '/b/x/y', '/c']
+LIB_M = ("#!lua name=mmtm\n"
+         "redis.register_function('mmt_m', function(keys, args) redis.call('INCRBY', keys[1], args[1]) "
+         "return redis.call('SADD', keys[2], args[2]) end)")
+LIB_A = ("#!lua name=mmt\n"
+         "redis.register_function('mmt_a', function(keys, args) redis.call('SET', keys[1], args[1]) "
+         "return redis.call('RPUSH', keys[2], args[1]) end)\n"
+         "redis.register_function('mmt_b', function(keys, args) redis.call('HSET', keys[1], args[1], args[2]) "
+         "redis.call('ZINCRBY', keys[3], 1, args[1]) return redis.call('SADD', keys[2], args[1]) end)\n"
+         "redis.register_function('mmt_c', function(keys, args) local v = redis.call('INCR', keys[1]) "
+         "redis.call('SET', keys[2], v, 'PX', args[1]) return v end)")
+LIB_A2 = LIB_A + "\n-- version 2"
 LUA_A = "redis.call('SET',KEYS[1],ARGV[1]) return redis.call('RPUSH',KEYS[2],ARGV[1])"
 LUA_B = "redis.call('HSET',KEYS[1],ARGV[1],ARGV[2]) return redis.call('SADD',KEYS[2],ARGV[1])"
 LUA_C = "local v=redis.call('INCR',KEYS[1]) redis.call('SET',KEYS[2],v) return v"
@@ -259,14 +292,32 @@ class Gen:
             (4, self.f_xadd), (2, self.f_xdel), (2, self.f_xtrim), (2, self.f_xgroup), (2, self.f_xreadgroup),
             (2, self.f_xack),
             (3, self.f_pfadd), (1, self.f_pfmerge), (3, self.f_geoadd), (2, self.f_sort),
+            (2, self.f_hexpire), (1, self.f_hpexpire), (1, self.f_hexpireat), (1, self.f_hpexpireat),
+            (1, self.f_hpersist), (2, self.f_hgetex), (2, self.f_hsetex), (1, self.f_hmset),
+            (1, self.f_blpop), (1, self.f_brpop), (1, self.f_blmove), (1, self.f_blmpop), (1, self.f_brpoplpush),
+            (1, self.f_bzpopmin), (1, self.f_bzpopmax), (1, self.f_bzmpop), (1, self.f_lmpop), (1, self.f_zmpop),
+            (2, self.f_lpushx), (2, self.f_rpushx),
+            (1, self.f_sdiffstore), (1, self.f_zdiffstore), (1, self.f_zinterstore), (1, self.f_zrangestore),
+            (1, self.f_geosearchstore), (1, self.f_georadius), (1, self.f_georadiusbymember), (1, self.f_bitop),
+            (1, self.f_zremrangebylex), (1, self.f_zremrangebyrank),
+            (2, self.f_move), (1, self.f_copydb), (0.3, self.f_swapdb), (0.2, self.f_flushdb), (1, self.f_restore),
+            (1, self.f_pexpireat),
+            (1, self.f_setex), (1, self.f_psetex), (1, self.f_setnx), (1, self.f_msetex), (1, self.f_delex),
+            (1, self.f_delifeq), (2, self.f_increx),
+            (1, self.f_xclaim), (1, self.f_xautoclaim), (1, self.f_xsetid), (1, self.f_xackdel), (1, self.f_xdelex),
+            (1, self.f_xgroup2),
+            (3, self.f_phset), (1, self.f_phmset), (2, self.f_phdel), (1, self.f_phpathdel),
+            (3, self.f_fcall), (0.3, self.f_function),
         ]
+        self.dumps = collections.deque(maxlen=30)
         self.only = set(x.upper() for x in cfg['only'].split(',') if x) if cfg.get('only') else None
+        self.db0 = cfg['model_ratio'] == 0 and self.only is not None
+        if self.only is not None and 'FLUSHALL' in self.only:
+            wr.append((0.2, self.f_flushall))
         if self.only is not None:
             keep = []
             for w, f in wr:
-                x = f()
-                nm = (x[0] if isinstance(x, tuple) else x)[0]
-                if nm in self.only:
+                if {op_name(f()) for _ in range(40)} & self.only:
                     keep.append((w, f))
             wr = keep
         self.writes = wr
@@ -276,7 +327,7 @@ class Gen:
         self.multi_on = self.only is None or 'MULTI' in self.only
         self.eval_on = self.only is None or 'EVAL' in self.only
         rd = [self.r_get, self.r_hgetall, self.r_lrange, self.r_zrange, self.r_xrange, self.r_scan, self.r_smembers,
-              self.r_misc, self.r_mget] + ([self.r_pfcount] if cfg['hll_reads'] else [])
+              self.r_misc, self.r_mget, self.r_phgetall] + ([self.r_pfcount] if cfg['hll_reads'] else [])
         self.rd = rd
 
     def K(self, t):
@@ -591,6 +642,427 @@ class Gen:
         src = self.K(self.r.choice(['l', 'e', 'z']))
         return ['SORT', src, 'ALPHA', 'LIMIT', 0, 10, 'STORE', self.K('l')]
 
+    def fields(self, lo=1, hi=3):
+        n = self.r.randint(lo, hi)
+        return ['FIELDS', n] + ['f%d' % self.r.randrange(16) for _ in range(n)]
+
+    def hexp_cond(self):
+        o = self.r.random()
+        if o < 0.6:
+            return []
+        return [self.r.choice(['NX', 'XX', 'GT', 'LT'])]
+
+    def f_hexpire(self):
+        return ['HEXPIRE', self.K('h'), self.r.randint(1, self.ttl)] + self.hexp_cond() + self.fields()
+
+    def f_hpexpire(self):
+        return ['HPEXPIRE', self.K('h'), self.r.randint(100, self.ttl * 1000)] + self.hexp_cond() + self.fields()
+
+    def f_hexpireat(self):
+        return ['HEXPIREAT', self.K('h'), int(time.time()) + self.r.randint(-1, self.ttl)] + self.hexp_cond() + \
+            self.fields()
+
+    def f_hpexpireat(self):
+        return ['HPEXPIREAT', self.K('h'), int(time.time() * 1000) + self.r.randint(-500, self.ttl * 1000)] + \
+            self.hexp_cond() + self.fields()
+
+    def f_hpersist(self):
+        return ['HPERSIST', self.K('h')] + self.fields()
+
+    def ttl_opt(self, keep=None):
+        r = self.r
+        o = r.random()
+        if o < 0.25:
+            return ['EX', r.randint(1, self.ttl)]
+        if o < 0.45:
+            return ['PX', r.randint(200, self.ttl * 1000)]
+        if o < 0.55:
+            return ['EXAT', int(time.time()) + r.randint(1, self.ttl)]
+        if o < 0.65:
+            return ['PXAT', int(time.time() * 1000) + r.randint(200, self.ttl * 1000)]
+        if o < 0.8 and keep:
+            return [keep]
+        return []
+
+    def f_hgetex(self):
+        return ['HGETEX', self.K('h')] + self.ttl_opt('PERSIST') + self.fields()
+
+    def f_hsetex(self):
+        r = self.r
+        a = ['HSETEX', self.K('h')]
+        o = r.random()
+        if o < 0.15:
+            a.append(r.choice(['NX', 'XX']))
+        o = r.random()
+        if o < 0.3:
+            a.append(r.choice(['FNX', 'FXX']))
+        a += self.ttl_opt('KEEPTTL')
+        n = r.randint(1, 3)
+        a += ['FIELDS', n]
+        for _ in range(n):
+            a += ['f%d' % r.randrange(16), self.val()]
+        return a
+
+    def f_hmset(self):
+        a = ['HMSET', self.K('h')]
+        for _ in range(self.r.randint(1, 3)):
+            a += ['f%d' % self.r.randrange(16), self.val()]
+        return a
+
+    def tmo(self):
+        return self.r.choice(['0.01', '0.02', '0.005'])
+
+    def f_blpop(self):
+        return ['BLPOP'] + [self.K('l') for _ in range(self.r.randint(1, 2))] + [self.tmo()]
+
+    def f_brpop(self):
+        return ['BRPOP'] + [self.K('l') for _ in range(self.r.randint(1, 2))] + [self.tmo()]
+
+    def f_blmove(self):
+        return ['BLMOVE', self.K('l'), self.K('l'), self.r.choice(['LEFT', 'RIGHT']), self.r.choice(['LEFT', 'RIGHT']),
+                self.tmo()]
+
+    def f_brpoplpush(self):
+        return ['BRPOPLPUSH', self.K('l'), self.K('l'), self.tmo()]
+
+    def mpop(self, name, t, ends, tmo=False):
+        n = self.r.randint(1, 3)
+        a = [name] + ([self.tmo()] if tmo else []) + [n] + [self.K(t) for _ in range(n)] + [self.r.choice(ends)]
+        if self.r.random() < 0.5:
+            a += ['COUNT', self.r.randint(1, 3)]
+        return a
+
+    def f_blmpop(self):
+        return self.mpop('BLMPOP', 'l', ['LEFT', 'RIGHT'], True)
+
+    def f_lmpop(self):
+        return self.mpop('LMPOP', 'l', ['LEFT', 'RIGHT'])
+
+    def f_bzmpop(self):
+        return self.mpop('BZMPOP', 'z', ['MIN', 'MAX'], True)
+
+    def f_zmpop(self):
+        return self.mpop('ZMPOP', 'z', ['MIN', 'MAX'])
+
+    def f_bzpopmin(self):
+        return ['BZPOPMIN'] + [self.K('z') for _ in range(self.r.randint(1, 2))] + [self.tmo()]
+
+    def f_bzpopmax(self):
+        return ['BZPOPMAX'] + [self.K('z') for _ in range(self.r.randint(1, 2))] + [self.tmo()]
+
+    def f_lpushx(self):
+        return ['LPUSHX', self.K('l')] + [self.val() for _ in range(self.r.randint(1, 3))]
+
+    def f_rpushx(self):
+        return ['RPUSHX', self.K('l')] + [self.val() for _ in range(self.r.randint(1, 3))]
+
+    def f_sdiffstore(self):
+        return ['SDIFFSTORE', self.K('e'), self.K('e'), self.K('e')]
+
+    def zsrc(self):
+        n = self.r.randint(1, 3)
+        return [n] + [self.K('z') for _ in range(n)]
+
+    def f_zdiffstore(self):
+        return ['ZDIFFSTORE', self.K('z')] + self.zsrc()
+
+    def f_zinterstore(self):
+        a = ['ZINTERSTORE', self.K('z')] + self.zsrc()
+        if self.r.random() < 0.3:
+            a += ['WEIGHTS'] + [self.r.randint(1, 3) for _ in range(a[2])]
+        if self.r.random() < 0.3:
+            a += ['AGGREGATE', self.r.choice(['SUM', 'MIN', 'MAX'])]
+        return a
+
+    def f_zrangestore(self):
+        r = self.r
+        a = ['ZRANGESTORE', self.K('z'), self.K('z')]
+        o = r.random()
+        if o < 0.4:
+            a += [r.randint(0, 3), r.randint(3, 20)]
+        elif o < 0.7:
+            lo = r.randint(-10, 5)
+            a += [lo, lo + r.randint(0, 8), 'BYSCORE']
+        else:
+            lo = r.randrange(40)
+            a += ['[m%d' % lo, '(m%d' % (lo + r.randint(1, 20)), 'BYLEX']
+        if r.random() < 0.2 and o >= 0.4:
+            a = a[:3] + [a[4], a[3]] + a[5:] + ['REV']
+        if r.random() < 0.2 and o >= 0.4:
+            a += ['LIMIT', 0, r.randint(1, 5)]
+        return a
+
+    def unit_r(self):
+        return [self.r.choice([1000, 3000, 6000]), 'km']
+
+    def f_geosearchstore(self):
+        r = self.r
+        a = ['GEOSEARCHSTORE', self.K('g'), self.K('g')]
+        if r.random() < 0.5:
+            a += ['FROMMEMBER', self.mem()]
+        else:
+            a += ['FROMLONLAT', '%.3f' % r.uniform(-120, 120), '%.3f' % r.uniform(-80, 80)]
+        if r.random() < 0.5:
+            a += ['BYRADIUS'] + self.unit_r()
+        else:
+            a += ['BYBOX', r.choice([2000, 8000]), r.choice([2000, 8000]), 'km']
+        if r.random() < 0.3:
+            a += ['COUNT', r.randint(1, 5)]
+        if r.random() < 0.5:
+            a.append('STOREDIST')
+        return a
+
+    def f_georadius(self):
+        a = ['GEORADIUS', self.K('g'), '%.3f' % self.r.uniform(-120, 120), '%.3f' % self.r.uniform(-80, 80)] + \
+            self.unit_r()
+        return a + [self.r.choice(['STORE', 'STOREDIST']), self.K(self.r.choice(['g', 'z']))]
+
+    def f_georadiusbymember(self):
+        a = ['GEORADIUSBYMEMBER', self.K('g'), self.mem()] + self.unit_r()
+        if self.r.random() < 0.3:
+            a += ['COUNT', self.r.randint(1, 5)]
+        return a + [self.r.choice(['STORE', 'STOREDIST']), self.K(self.r.choice(['g', 'z']))]
+
+    def f_bitop(self):
+        op = self.r.choice(['AND', 'OR', 'XOR', 'NOT'])
+        n = 1 if op == 'NOT' else self.r.randint(2, 3)
+        return ['BITOP', op, self.K('s')] + [self.K('s') for _ in range(n)]
+
+    def f_zremrangebylex(self):
+        lo = self.r.randrange(40)
+        a = self.r.choice(['[', '('])
+        return ['ZREMRANGEBYLEX', self.K('z'), self.r.choice(['-', '%sm%d' % (a, lo)]),
+                '%sm%d' % (self.r.choice(['[', '(']), lo + self.r.randint(0, 6))]
+
+    def f_zremrangebyrank(self):
+        a = self.r.randint(-4, 3)
+        return ['ZREMRANGEBYRANK', self.K('z'), a, a + self.r.randint(0, 3)]
+
+    def odb(self, lo=1):
+        return self.r.randint(lo, NDB - 1)
+
+    def f_move(self):
+        k = self.K(self.r.choice(CTYPES))
+        if self.r.random() < 0.5:
+            return ['MOVE', k, self.odb()]
+        d = self.odb()
+        return Seq('MOVE', [['SELECT', d], ['MOVE', k, self.r.choice([0, 0, self.odb()])], ['SELECT', 0]], ri=1)
+
+    def f_copydb(self):
+        a = ['COPY', *self.pair(), 'DB', self.odb()]
+        if self.r.random() < 0.5:
+            a.append('REPLACE')
+        return a
+
+    def f_swapdb(self):
+        a, b = self.r.sample(range(0 if self.db0 else 1, NDB), 2)
+        return ['SWAPDB', a, b]
+
+    def f_flushdb(self):
+        d = self.odb(0 if self.db0 else 1)
+        o = [] if self.r.random() < 0.5 else [self.r.choice(['ASYNC', 'SYNC'])]
+        if d == 0:
+            return ['FLUSHDB'] + o
+        return Seq('FLUSHDB', [['SELECT', d], ['FLUSHDB'] + o, ['SELECT', 0]], ri=1)
+
+    def f_flushall(self):
+        return ['FLUSHALL'] + ([] if self.r.random() < 0.5 else [self.r.choice(['ASYNC', 'SYNC'])])
+
+    def f_restore(self):
+        r = self.r
+        t = r.choice(CTYPES)
+        src = self.K(t)
+
+        def cb(rep, t=t):
+            if isinstance(rep, str) and not isinstance(rep, RErr):
+                self.dumps.append((t, rep))
+        cmds = []
+        if self.dumps:
+            dt, pl = r.choice(list(self.dumps))
+            o = r.random()
+            if o < 0.5:
+                ttl = [0]
+            elif o < 0.8:
+                ttl = [r.randint(200, self.ttl * 1000)]
+            else:
+                ttl = [int(time.time() * 1000) + r.randint(-500, self.ttl * 1000), 'ABSTTL']
+            a = ['RESTORE', self.K(dt), ttl[0], pl]
+            if r.random() < 0.6:
+                a.append('REPLACE')
+            a += ttl[1:]
+            if r.random() < 0.2:
+                a += r.choice([['IDLETIME', r.randint(0, 100)], ['FREQ', r.randint(0, 255)]])
+            cmds.append(a)
+        cmds.append(['DUMP', src])
+        return Seq('RESTORE', cmds, cb=cb, ri=len(cmds) - 1)
+
+    def f_pexpireat(self):
+        return ['PEXPIREAT', self.K(self.r.choice(CTYPES)), int(time.time() * 1000) + self.r.randint(-500, self.ttl * 1000)]
+
+    def f_setex(self):
+        return ['SETEX', self.K('s'), self.r.randint(1, self.ttl), self.val()]
+
+    def f_psetex(self):
+        return ['PSETEX', self.K('s'), self.r.randint(200, self.ttl * 1000), self.val()]
+
+    def f_setnx(self):
+        return ['SETNX', self.K('s'), self.val()]
+
+    def f_msetex(self):
+        n = self.r.randint(1, 3)
+        a = ['MSETEX', n]
+        for _ in range(n):
+            a += [self.K('s'), self.val()]
+        if self.r.random() < 0.3:
+            a.append(self.r.choice(['NX', 'XX']))
+        return a + self.ttl_opt('KEEPTTL')
+
+    def f_delex(self):
+        return ['DELEX', self.K('s'), self.r.choice(['IFEQ', 'IFNE']), 'v%d' % self.r.randrange(40)]
+
+    def f_delifeq(self):
+        return ['DELIFEQ', self.K('s'), 'v%d' % self.r.randrange(40)]
+
+    def f_increx(self):
+        r = self.r
+        a = ['INCREX', self.K('s')]
+        if r.random() < 0.2:
+            a.append(r.choice(['NX', 'XX']))
+        t = self.ttl_opt('PERSIST')
+        a += t
+        if r.random() < 0.3 and t and t[0] != 'PERSIST':
+            a.append('ENX')
+        if r.random() < 0.7:
+            a += ['BYINT', r.randint(-5, 9)]
+        elif r.random() < 0.5:
+            a += ['BYFLOAT', '%.2f' % r.uniform(-5, 5)]
+        if r.random() < 0.3:
+            a += ['LBOUND', r.randint(-50, 0)]
+        if r.random() < 0.3:
+            a += ['UBOUND', r.randint(0, 80)]
+        if r.random() < 0.3:
+            a.append('SATURATE')
+        return a
+
+    def xid(self, k):
+        d = self.ids.get(k)
+        return self.r.choice(list(d)) if d else '1-1'
+
+    def f_xclaim(self):
+        r = self.r
+        k = self.K('x')
+        a = ['XCLAIM', k, 'g%d' % r.randrange(2), self.cons, r.choice([0, 0, 10, 1000])] + \
+            [self.xid(k) for _ in range(r.randint(1, 3))]
+        for o in (['IDLE', r.randint(0, 500)], ['RETRYCOUNT', r.randint(0, 5)], ['FORCE'], ['JUSTID']):
+            if r.random() < 0.2:
+                a += o
+        return a
+
+    def f_xautoclaim(self):
+        r = self.r
+        a = ['XAUTOCLAIM', self.K('x'), 'g%d' % r.randrange(2), self.cons, r.choice([0, 10]), '0-0',
+             'COUNT', r.randint(1, 10)]
+        if r.random() < 0.3:
+            a.append('JUSTID')
+        return a
+
+    def f_xsetid(self):
+        r = self.r
+        k = self.K('x')
+        d = self.ids.get(k)
+        if d and r.random() < 0.5:
+            ms, sq = max(d, key=lambda x: tuple(int(p) for p in x.split('-'))).split('-')
+            i = '%s-%d' % (ms, int(sq) + r.randint(0, 3))
+        else:
+            i = '%d-%d' % (int(time.time() * 1000) + r.randint(-3000, 300), r.randint(0, 5))
+        a = ['XSETID', k, i]
+        if r.random() < 0.15:
+            a += ['ENTRIESADDED', r.randint(1000, 100000)]
+        return a
+
+    def xids(self, k):
+        n = self.r.randint(1, 3)
+        return ['IDS', n] + [self.xid(k) for _ in range(n)]
+
+    def f_xackdel(self):
+        k = self.K('x')
+        a = ['XACKDEL', k, 'g%d' % self.r.randrange(2)]
+        if self.r.random() < 0.6:
+            a.append(self.r.choice(['KEEPREF', 'DELREF', 'ACKED']))
+        return a + self.xids(k)
+
+    def f_xdelex(self):
+        k = self.K('x')
+        a = ['XDELEX', k]
+        if self.r.random() < 0.6:
+            a.append(self.r.choice(['KEEPREF', 'DELREF', 'ACKED']))
+        return a + self.xids(k)
+
+    def f_xgroup2(self):
+        r = self.r
+        k = self.K('x')
+        g = 'g%d' % r.randrange(2)
+        o = r.random()
+        if o < 0.4:
+            return ['XGROUP', 'SETID', k, g, r.choice(['$', '0', self.xid(k)])]
+        if o < 0.7:
+            return ['XGROUP', 'CREATECONSUMER', k, g, 'cx%d' % r.randrange(4)]
+        return ['XGROUP', 'DELCONSUMER', k, g, r.choice(['cx%d' % r.randrange(4), self.cons])]
+
+    def path(self):
+        return self.r.choice(PATHS)
+
+    def phfields(self):
+        n = self.r.randint(1, 3)
+        a = ['FIELDS', n]
+        for _ in range(n):
+            a += ['f%d' % self.r.randrange(6), self.val()]
+        return a
+
+    def f_phset(self):
+        a = ['PHSET', self.K('y'), self.path()]
+        if self.r.random() < 0.25:
+            a.append(self.r.choice(['FNX', 'FXX']))
+        return a + self.phfields()
+
+    def f_phmset(self):
+        a = ['PHMSET', self.K('y')]
+        for p in self.r.sample(PATHS, self.r.randint(1, 3)):
+            a += [p] + self.phfields()
+        return a
+
+    def f_phdel(self):
+        return ['PHDEL', self.K('y'), self.path()] + ['f%d' % self.r.randrange(6) for _ in range(self.r.randint(0, 2))]
+
+    def f_phpathdel(self):
+        if self.r.random() < 0.05:
+            return ['PHPATHDEL', self.K('y'), '', 'WITHSUBPATHS']
+        a = ['PHPATHDEL', self.K('y'), self.path()]
+        if self.r.random() < 0.4:
+            a.append('WITHSUBPATHS')
+        return a
+
+    def f_fcall(self):
+        o = self.r.random()
+        if o < 0.4:
+            return ['FCALL', 'mmt_a', 2, self.K('s'), self.K('l'), self.val()]
+        if o < 0.7:
+            return ['FCALL', 'mmt_b', 3, self.K('h'), self.K('e'), self.K('z'), 'f%d' % self.r.randrange(16), self.val()]
+        return ['FCALL', 'mmt_c', 2, self.K('s'), self.K('s'), self.r.randint(200, self.ttl * 1000)]
+
+    def f_function(self):
+        o = self.r.random()
+        if o < 0.5:
+            return ['FUNCTION', 'LOAD', 'REPLACE', self.r.choice([LIB_A, LIB_A2])]
+        if o < 0.7 and self.cfg.get('fdump'):
+            return ['FUNCTION', 'RESTORE', self.cfg['fdump'], 'REPLACE']
+        if o < 0.9 or not self.db0:
+            return ['FUNCTION', 'DELETE', 'mmt']
+        return ['FUNCTION', 'FLUSH'] + ([] if self.r.random() < 0.5 else [self.r.choice(['ASYNC', 'SYNC'])])
+
+    def r_phgetall(self):
+        return ['PHGETALL', self.K('y'), self.path()]
+
     def r_get(self):
         return ['GET', self.K('s')]
 
@@ -631,17 +1103,21 @@ class Gen:
         return ['EVAL', LUA_C, 2, self.K('s'), self.K('s')]
 
     def chaos_write(self):
-        f = self.r.choices(self.w_fn, self.w_w)[0]
-        x = f()
-        if isinstance(x, tuple):
-            return x
-        return x, None
+        for _ in range(100):
+            x = self.r.choices(self.w_fn, self.w_w)[0]()
+            if self.only is None or op_name(x) in self.only:
+                break
+        return x
 
     def simple_write(self):
-        while True:
-            a, _ = self.chaos_write()
+        for _ in range(50):
+            x = self.chaos_write()
+            if isinstance(x, Seq):
+                continue
+            a = x[0] if isinstance(x, tuple) else x
             if a[0] not in ('XREADGROUP',):
                 return a
+        return ['PING']
 
     def chaos_op(self):
         r = self.r.random()
@@ -655,7 +1131,10 @@ class Gen:
             return Op('EVAL', [self.f_eval()])
         if not self.w_fn:
             return Op('PING', [['PING']])
-        a, cb = self.chaos_write()
+        x = self.chaos_write()
+        if isinstance(x, Seq):
+            return Op(x.name, x.cmds, cb=x.cb, ri=x.ri)
+        a, cb = x if isinstance(x, tuple) else (x, None)
         return Op(a[0], [a], cb=cb)
 
     def m_key(self, f):
@@ -672,6 +1151,8 @@ class Gen:
                 a, d = ['INCRBY', k, d], d
             elif o < 0.6:
                 a, d = ['DECRBY', k, d], -d
+            elif o < 0.7:
+                a = ['INCREX', k, 'BYINT', d]
             elif o < 0.85:
                 a, d = ['INCR', k], 1
             else:
@@ -690,7 +1171,16 @@ class Gen:
         if f == 'z':
             d = r.choice([-3, -2, -1, 1, 2, 3, 4, 5])
             m = 'z%d' % r.randrange(30)
+            if r.random() < 0.3:
+                return Op('ZADD', [['ZADD', k, 'INCR', d, m]], family='model', items=[('n', k, m, d)])
             return Op('ZINCRBY', [['ZINCRBY', k, d, m]], family='model', items=[('n', k, m, d)])
+        if f == 'f':
+            n = r.randrange(self.nm)
+            d = r.choice([-2, -1, 1, 2, 3])
+            t = self.tok()
+            ck, sk = 'm:c:%d' % n, 'm:s:%d' % n
+            return Op('FCALL', [['FCALL', 'mmt_m', 2, ck, sk, d, t]], family='model',
+                      items=[('n', ck, '', d), ('s', sk, t)])
         if f == 'x':
             t = self.tok()
             return Op('XADD', [['XADD', k, '*', 't', t]], family='model', items=[('n', k, '#', 1), ('s', k, t)])
@@ -799,12 +1289,12 @@ def run_worker(cfg, node, port, wid, end, stop, out):
                         if isinstance(x, RErr):
                             st.err(o.name, classify(x, o.family), x)
             else:
-                x = rr[0]
-                if isinstance(x, RErr):
-                    bad = True
-                    st.err(o.name, classify(x, o.family), x)
-                elif o.cb:
-                    o.cb(x)
+                for x in rr:
+                    if isinstance(x, RErr):
+                        bad = True
+                        st.err(o.name, classify(x, o.family), x)
+                if o.cb and not isinstance(rr[o.ri], RErr):
+                    o.cb(rr[o.ri])
             if o.items:
                 if bad:
                     pass
@@ -1112,6 +1602,161 @@ class Faults(threading.Thread):
             r = c.cmd('BGSAVE')
             c.close()
             f['detail'] = 'BGSAVE -> %s' % r
+        elif kind == 'fullsync':
+            self.fullsync(i, f)
+
+    def sync_full(self):
+        n = 0
+        for j in range(self.cl.a.nodes):
+            try:
+                c = self.cl.conn(j, 10)
+                n += int(parse_info(c.cmd('INFO', 'stats')).get('sync_full', 0))
+                c.close()
+            except (OSError, ConnectionError, ValueError):
+                pass
+        return n
+
+    def fullsync(self, i, f):
+        """Force a full sync of node i. 'wipe': kill -9, remove the data files (not mm-node.local), start, link.
+        'relink': REPLICAOF REMOVE and ADD of one upstream; the node keeps its data, so the full sync merges."""
+        cl = self.cl
+        adds = [cm for cm in cl.topo[i] if len(cm) == 4 and cm[1] == 'ADD']
+        mode = 'wipe' if not adds or self.r.random() < 0.5 else 'relink'
+        before = self.sync_full()
+        if mode == 'wipe':
+            f['killed'] = True
+            os.kill(cl.pids[i], signal.SIGKILL)
+            t = time.time()
+            while cl.alive(i) and time.time() - t < 5:
+                time.sleep(0.05)
+            gone = []
+            for fn in os.listdir(cl.dirs[i]):
+                if fn in ('log', 'mm-node.local'):
+                    continue
+                path = os.path.join(cl.dirs[i], fn)
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.unlink(path)
+                gone.append(fn)
+            cl.start_node(i)
+            cl.link(i)
+            ok, _ = cl.ready(i, 120)
+            f['detail'] = 'wipe (removed %s), restarted, ready=%s' % (','.join(sorted(gone)) or 'nothing', ok)
+        else:
+            cm = self.r.choice(adds)
+            c = cl.conn(i, 30)
+            r1 = c.cmd('REPLICAOF', 'REMOVE', cm[2], cm[3])
+            time.sleep(0.5)
+            r2 = c.cmd('REPLICAOF', 'ADD', cm[2], cm[3])
+            c.close()
+            ok, _ = cl.ready(i, 120)
+            f['detail'] = 'relink %s:%s (REMOVE -> %s, ADD -> %s), ready=%s' % (cm[2], cm[3], r1, r2, ok)
+        t = time.time()
+        while self.sync_full() <= before and time.time() - t < 20:
+            time.sleep(0.5)
+        f['detail'] += ', sync_full +%d' % (self.sync_full() - before)
+
+
+def fn_libs(c):
+    """Return the sorted (name, code) pairs of the function libraries of a node."""
+    r = c.cmd('FUNCTION', 'LIST', 'WITHCODE')
+    out = []
+    for lib in r if isinstance(r, list) else []:
+        d = {lib[j]: lib[j + 1] for j in range(0, len(lib) - 1, 2)}
+        out.append((d.get('library_name'), d.get('library_code')))
+    return sorted(out)
+
+
+def load_functions(cl, cfg):
+    """Load the function libraries on node a and wait until all nodes have them. If they do not come, load them on each
+    node. Keep the FUNCTION DUMP payload for FUNCTION RESTORE."""
+    c = cl.conn(0)
+    for lib in (LIB_M, LIB_A):
+        r = c.cmd('FUNCTION', 'LOAD', 'REPLACE', lib)
+        if isinstance(r, RErr):
+            raise RuntimeError('FUNCTION LOAD on a: %s' % r)
+    cfg['fdump'] = c.cmd('FUNCTION', 'DUMP')
+    want = fn_libs(c)
+    c.close()
+    t = time.time()
+    while time.time() - t < 15:
+        got = []
+        for i in range(cl.a.nodes):
+            c = cl.conn(i)
+            got.append(fn_libs(c))
+            c.close()
+        if all(g == want for g in got):
+            plog('function libraries replicated to all nodes in %.1fs' % (time.time() - t))
+            return True
+        time.sleep(0.3)
+    plog('function libraries not on all nodes after 15s: load them on each node')
+    for i in range(cl.a.nodes):
+        c = cl.conn(i)
+        for lib in (LIB_M, LIB_A):
+            c.cmd('FUNCTION', 'LOAD', 'REPLACE', lib)
+        c.close()
+    return False
+
+
+def check_functions(cl, timeout=30):
+    """Poll until all nodes have the same function libraries."""
+    t = time.time()
+    libs = {}
+    while time.time() - t < timeout:
+        libs = {}
+        for i, nn in enumerate(cl.names):
+            c = cl.conn(i, 20)
+            libs[nn] = fn_libs(c)
+            c.close()
+        if len({repr(v) for v in libs.values()}) == 1:
+            return True, {nn: [x[0] for x in v] for nn, v in libs.items()}
+        time.sleep(1.0)
+    return False, {nn: [(x[0], len(x[1] or ''), hash(x[1]) & 0xffff) for x in v] for nn, v in libs.items()}
+
+
+def prefill(cl, a):
+    """Write about --prefill-mb MB with pipelined real writes, split over all nodes: strings of 1000 bytes and hashes of
+    8 fields of 100 bytes. The keys are 'f:<node>:<n>' and 'f:h:<node>:<n>'."""
+    target = a.prefill_mb * 1024 * 1024 // a.nodes
+    errs = []
+
+    def one(i):
+        c = cl.conn(i, 120)
+        rnd = random.Random(a.seed * 7 + i)
+        done = 0
+        n = 0
+        try:
+            while done < target:
+                cmds = []
+                for _ in range(200):
+                    if rnd.random() < 0.7:
+                        args = ['MSET']
+                        for _ in range(10):
+                            args += ['f:%s:%d' % (cl.names[i], n), ('%d' % n).ljust(1000, rnd.choice('abcdefgh'))]
+                            n += 1
+                        done += 10 * 1010
+                    else:
+                        args = ['HSET', 'f:h:%s:%d' % (cl.names[i], n)]
+                        for j in range(8):
+                            args += ['f%d' % j, ('%d.%d' % (n, j)).ljust(100, rnd.choice('ijklmnop'))]
+                        n += 1
+                        done += 8 * 110
+                    cmds.append(args)
+                for r in c.pipe(cmds):
+                    if isinstance(r, RErr):
+                        errs.append(str(r))
+        finally:
+            c.close()
+    ths = [threading.Thread(target=one, args=(i,)) for i in range(a.nodes)]
+    t = time.time()
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    plog('prefill wrote about %d MB in %.1fs (%d errors%s)' % (a.prefill_mb, time.time() - t, len(errs),
+                                                               ', e.g. %s' % errs[0] if errs else ''))
+    return not errs
 
 
 def pctl(vals, p):
@@ -1261,6 +1906,37 @@ def check_model(cl, model, a, kill_used):
     return mism, notes
 
 
+def hash_items(c, key):
+    """Return the sorted (field, value) pairs of a hash. A field with a TTL gets '@<expire time in ms>' after the value."""
+    r = c.cmd('HGETALL', key)
+    fl = [r[j] for j in range(0, len(r), 2)]
+    ex = c.cmd('HPEXPIRETIME', key, 'FIELDS', len(fl), *fl) if fl else []
+    if not isinstance(ex, list):
+        ex = [-1] * len(fl)
+    return sorted((r[2 * j], r[2 * j + 1] + ('@%s' % ex[j] if isinstance(ex[j], int) and ex[j] >= 0 else ''))
+                  for j in range(len(fl)))
+
+
+def path_items(c, key):
+    """Return the sorted (path, field, value) triples of a path hash."""
+    paths = []
+    cur = '0'
+    while True:
+        r = c.cmd('PHPATHSCAN', key, cur, 'COUNT', 1000)
+        if not isinstance(r, list):
+            break
+        cur = r[0]
+        paths += r[1]
+        if cur == '0':
+            break
+    out = []
+    for p in paths:
+        r = c.cmd('PHGETALL', key, p)
+        if isinstance(r, list):
+            out += [(p, r[j], r[j + 1]) for j in range(0, len(r), 2)]
+    return sorted(out)
+
+
 def dump_val(c, key, typ):
     if typ == 'string':
         return fmt(c.cmd('GET', key), 200)
@@ -1271,9 +1947,9 @@ def dump_val(c, key, typ):
     if typ == 'zset':
         return c.cmd('ZRANGE', key, 0, 19, 'WITHSCORES')
     if typ == 'hash':
-        r = c.cmd('HGETALL', key)
-        d = sorted((r[j], r[j + 1]) for j in range(0, len(r), 2))[:20]
-        return d
+        return hash_items(c, key)[:20]
+    if typ == 'pathhash':
+        return path_items(c, key)[:20]
     if typ == 'stream':
         return [c.cmd('XLEN', key), c.cmd('XRANGE', key, '-', '+', 'COUNT', 20)]
     return None
@@ -1283,8 +1959,9 @@ def full_elems(c, key, typ):
     if typ == 'set':
         return set(c.cmd('SMEMBERS', key))
     if typ == 'hash':
-        r = c.cmd('HGETALL', key)
-        return {'%s=%s' % (r[j], r[j + 1]) for j in range(0, len(r), 2)}
+        return {'%s=%s' % x for x in hash_items(c, key)}
+    if typ == 'pathhash':
+        return {'%s|%s=%s' % x for x in path_items(c, key)}
     if typ == 'zset':
         r = c.cmd('ZRANGE', key, 0, -1, 'WITHSCORES')
         return {'%s=%s' % (r[j], r[j + 1]) for j in range(0, len(r), 2)}
@@ -1326,77 +2003,88 @@ def digest_pass(cl, conns, keys):
 
 
 def check_diff(cl, a):
-    """Compare each key on all nodes."""
+    """Compare each key of each database that the run uses on all nodes. A key outside db 0 shows as '<db>/<key>'."""
     conns = [cl.conn(i, 300) for i in range(a.nodes)]
-    per = [scan_all(c) for c in conns]
-    allk = set().union(*per)
-    counts = {cl.names[i]: len(per[i]) for i in range(a.nodes)}
-    diff = digest_pass(cl, conns, allk)
-    transient = 0
-    for _ in range(3):
-        if not diff:
-            break
-        time.sleep(1.0)
-        nd = digest_pass(cl, conns, diff.keys())
-        transient += len(diff) - len(nd)
-        diff = nd
-    hll_cache = 0
-    for k in list(diff):
-        vals = diff[k]
-        if all(v[0] == 'string' for v in vals.values()):
-            regs = set()
-            for c in conns:
-                h = c.cmd('GETRANGE', k, 0, 3)
-                regs.add(None if h != 'HYLL' else str(c.cmd('PFDEBUG', 'GETREG', k)))
-            if len(regs) == 1 and None not in regs:
-                del diff[k]
-                hll_cache += 1
+    counts = {nn: 0 for nn in cl.names}
+    tot = {'total_keys': 0, 'diff_count': 0, 'only_on_some_nodes': 0, 'transient_resolved': 0, 'hll_cache_only': 0}
     out = []
-    only = 0
-    for k in sorted(diff):
-        e = {'key': k, 'nodes': {}}
-        types = set()
-        for i, nn in enumerate(cl.names):
-            typ, dg = diff[k][nn]
-            types.add(typ)
-            c = conns[i]
-            ent = {'type': typ, 'digest': dg[:12], 'pttl': c.cmd('PTTL', k)}
-            if typ != 'none':
-                ent['value'] = dump_val(c, k, typ)
-            e['nodes'][nn] = ent
-        present = [nn for nn in cl.names if e['nodes'][nn]['type'] != 'none']
-        if len(present) < len(cl.names):
-            e['only_on'] = present
-            only += 1
-        if len(out) < 100 and len(types - {'none'}) == 1:
-            typ = (types - {'none'}).pop()
-            sets = {}
+    for db in range(NDB):
+        for c in conns:
+            c.cmd('SELECT', db)
+        per = [scan_all(c) for c in conns]
+        allk = set().union(*per)
+        for i in range(a.nodes):
+            counts[cl.names[i]] += len(per[i])
+        tot['total_keys'] += len(allk)
+        diff = digest_pass(cl, conns, allk)
+        for _ in range(3):
+            if not diff:
+                break
+            time.sleep(1.0)
+            nd = digest_pass(cl, conns, diff.keys())
+            tot['transient_resolved'] += len(diff) - len(nd)
+            diff = nd
+        for k in list(diff):
+            vals = diff[k]
+            if all(v[0] == 'string' for v in vals.values()):
+                regs = set()
+                for c in conns:
+                    h = c.cmd('GETRANGE', k, 0, 3)
+                    regs.add(None if h != 'HYLL' else str(c.cmd('PFDEBUG', 'GETREG', k)))
+                if len(regs) == 1 and None not in regs:
+                    del diff[k]
+                    tot['hll_cache_only'] += 1
+        tot['diff_count'] += len(diff)
+        for k in sorted(diff):
+            e = {'key': k if db == 0 else '%d/%s' % (db, k), 'nodes': {}}
+            types = set()
             for i, nn in enumerate(cl.names):
-                if e['nodes'][nn]['type'] == typ:
-                    sets[nn] = full_elems(conns[i], k, typ)
-            if sets and all(v is not None for v in sets.values()):
-                ref = None
-                hint = {}
-                allv = set()
-                for v in sets.values():
-                    allv |= set(v.keys()) if isinstance(v, collections.Counter) else v
-                for nn, v in sets.items():
-                    have = set(v.keys()) if isinstance(v, collections.Counter) else v
-                    miss = sorted(allv - have)
-                    if miss:
-                        hint[nn] = {'missing_count': len(miss), 'missing_sample': miss[:8]}
-                    if isinstance(v, collections.Counter):
-                        hint.setdefault(nn, {})['len'] = sum(v.values())
-                if hint:
-                    e['hint'] = hint
-        out.append(e)
+                typ, dg = diff[k][nn]
+                types.add(typ)
+                c = conns[i]
+                ent = {'type': typ, 'digest': dg[:12], 'pttl': c.cmd('PTTL', k)}
+                if typ != 'none':
+                    ent['value'] = dump_val(c, k, typ)
+                e['nodes'][nn] = ent
+            present = [nn for nn in cl.names if e['nodes'][nn]['type'] != 'none']
+            if len(present) < len(cl.names):
+                e['only_on'] = present
+                tot['only_on_some_nodes'] += 1
+            if len(out) < 100 and len(types - {'none'}) == 1:
+                typ = (types - {'none'}).pop()
+                sets = {}
+                for i, nn in enumerate(cl.names):
+                    if e['nodes'][nn]['type'] == typ:
+                        sets[nn] = full_elems(conns[i], k, typ)
+                if sets and all(v is not None for v in sets.values()):
+                    hint = {}
+                    allv = set()
+                    for v in sets.values():
+                        allv |= set(v.keys()) if isinstance(v, collections.Counter) else v
+                    for nn, v in sets.items():
+                        have = set(v.keys()) if isinstance(v, collections.Counter) else v
+                        miss = sorted(allv - have)
+                        if miss:
+                            hint[nn] = {'missing_count': len(miss), 'missing_sample': miss[:8]}
+                        if isinstance(v, collections.Counter):
+                            hint.setdefault(nn, {})['len'] = sum(v.values())
+                    if hint:
+                        e['hint'] = hint
+            out.append(e)
     for c in conns:
         c.close()
-    return {'keys_per_node': counts, 'total_keys': len(allk), 'diff_count': len(diff), 'only_on_some_nodes': only,
-            'transient_resolved': transient, 'hll_cache_only': hll_cache, 'diffs': out}
+    tot['keys_per_node'] = counts
+    tot['diffs'] = out
+    return tot
 
 
-LOG_PATTERNS = ['WATCHDOG', 'crashed', 'Assertion', 'panic', 'MASTER aborted', 'Unexpected', 'divergence']
+def stall_fault(f):
+    """Return True if the fault stops the node for a time: a WATCHDOG line or a slow probe in its window is explained."""
+    return f['kind'] in ('sleep', 'kill') or bool(f.get('killed'))
+
+
+LOG_PATTERNS = ['WATCHDOG', 'crashed', 'Assertion', 'panic', 'MASTER aborted', 'Unexpected', 'divergence',
+                'digests are different']
 SIG_RE = re.compile(r'signal-handler \((\d+)\)')
 TS_RE = re.compile(r'(\d{1,2} \w{3} \d{4} \d\d:\d\d:\d\d)')
 
@@ -1409,7 +2097,7 @@ def check_logs(cl, faults):
         cnt = {p: 0 for p in LOG_PATTERNS}
         first = {p: [] for p in LOG_PATTERNS}
         explained = 0
-        wins = [(f['t'] - 2, f['end'] + 4) for f in faults if f['node'] == nn and f['kind'] in ('sleep', 'kill')]
+        wins = [(f['t'] - 2, f['end'] + 4) for f in faults if f['node'] == nn and stall_fault(f)]
         try:
             with open(path, errors='replace') as f:
                 lines = f.read().splitlines()
@@ -1489,6 +2177,8 @@ def render_text(S):
     L.append('Convergence: %s' % S['convergence']['msg'])
     for nn, v in S['convergence']['last'].items():
         L.append('  %s: %s' % (nn, v))
+    for nn, v in S['convergence'].get('mm_digest_check', {}).items():
+        L.append('  %s: DEBUG MM-DIGEST-CHECK -> %s' % (nn, v))
     L.append('')
     L.append('Errors (unexpected first)')
     nexp = 0
@@ -1551,7 +2241,9 @@ def parse_args(argv):
     p.add_argument('--converge-timeout', type=int, default=120)
     p.add_argument('--faults', action='store_true')
     p.add_argument('--fault-interval', type=float, default=15.0)
-    p.add_argument('--fault-kinds', default='kill,link,sleep,bgsave')
+    p.add_argument('--fault-kinds', default='kill,link,sleep,bgsave',
+                   help='comma list of kill, link, sleep, bgsave, fullsync')
+    p.add_argument('--prefill-mb', type=int, default=0, help='write about this many MB before the load')
     p.add_argument('--seed', type=int, default=None)
     p.add_argument('--keep', action='store_true', help='leave the nodes running at the end')
     p.add_argument('--server-args', default='', help='extra valkey-server arguments')
@@ -1563,6 +2255,12 @@ def parse_args(argv):
         a.nodes = 2 if a.topology == 'pair' else 3
     if a.seed is None:
         a.seed = int(time.time()) % 100000
+    bad = set(a.fault_kinds.split(',')) - {'kill', 'link', 'sleep', 'bgsave', 'fullsync'}
+    if bad:
+        p.error('unknown fault kinds: %s' % ','.join(sorted(bad)))
+    if 'FLUSHALL' in a.only.upper().split(',') and a.model_ratio != 0:
+        print('--only FLUSHALL: --model-ratio is set to 0', file=sys.stderr)
+        a.model_ratio = 0.0
     return a
 
 
@@ -1596,7 +2294,8 @@ def main(argv=None):
             setup_error('port %d already in use by a running server' % cl.ports[i])
     cfg = {'topology': a.topology, 'nodes': a.nodes, 'duration': a.duration, 'workers': a.workers, 'depth': a.depth,
            'rate': a.rate, 'model_ratio': a.model_ratio, 'model_keys': a.model_keys, 'chaos_keys': a.chaos_keys,
-           'chaos_ttl': a.chaos_ttl, 'slow_ms': a.slow_ms, 'seed': a.seed, 'faults': a.faults, 'src': a.src, 'hll_reads': a.hll_reads, 'only': a.only}
+           'chaos_ttl': a.chaos_ttl, 'slow_ms': a.slow_ms, 'seed': a.seed, 'faults': a.faults, 'src': a.src, 'hll_reads': a.hll_reads, 'only': a.only,
+           'prefill_mb': a.prefill_mb, 'fault_kinds': a.fault_kinds}
     with open(os.path.join(run_dir, 'config.json'), 'w') as f:
         json.dump(cfg, f, indent=1)
     plog('start run %s topology=%s nodes=%d duration=%ds faults=%s seed=%d' % (os.path.basename(run_dir), a.topology,
@@ -1630,6 +2329,11 @@ def main(argv=None):
                 json.dump(S, f, indent=1, default=str)
             return 2
         plog('nodes up and mm ready (ports %s)' % cl.ports)
+        S['functions_replicated_at_start'] = load_functions(cl, cfg)
+        if a.prefill_mb:
+            prefill(cl, a)
+            ok, first, _ = wait_converge(cl, max(a.converge_timeout, 300))
+            plog('prefill convergence: %s' % ('%.1fs' % first if ok else 'NOT converged'))
         return run_load_and_checks(a, cl, cfg, S, run_dir)
     finally:
         if not a.keep:
@@ -1684,7 +2388,7 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
         p.join(5)
     sampler.join(10)
     plog('load stopped, waiting for convergence')
-    kill_used = any(f['kind'] == 'kill' for f in flog)
+    kill_used = any(f['kind'] == 'kill' or f.get('killed') for f in flog)
 
     ok, first, last = wait_converge(cl, a.converge_timeout)
     conv_msg = 'NOT converged after %ds' % a.converge_timeout
@@ -1692,6 +2396,17 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
         conv_msg = 'converged: first equal poll %.1fs after the wait began, 3 stable polls' % first
     S['convergence'] = {'ok': ok, 'seconds': first, 'msg': conv_msg, 'last': last}
     plog('convergence: %s' % conv_msg)
+    if not ok:
+        dc = {}
+        for i, nn in enumerate(cl.names):
+            try:
+                c = cl.conn(i, 120)
+                dc[nn] = fmt(c.cmd('DEBUG', 'MM-DIGEST-CHECK'), 300)
+                c.close()
+            except (OSError, ConnectionError) as e:
+                dc[nn] = 'error %s' % e
+        S['convergence']['mm_digest_check'] = dc
+        plog('DEBUG MM-DIGEST-CHECK: %s' % dc)
 
     model = Model()
     calls = collections.Counter()
@@ -1701,6 +2416,9 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
     diff = check_diff(cl, a)
     plog('key diff done: %d keys, %d differ' % (diff['total_keys'], diff['diff_count']))
     S['diff'] = diff
+    fok, flibs = check_functions(cl)
+    S['functions'] = {'ok': fok, 'libs': flibs}
+    plog('function check: %s' % ('equal' if fok else 'DIFFERENT %s' % flibs))
     mism, _ = check_model(cl, model, a, kill_used)
     hard = [m for m in mism if m['hard']]
     plog('model check done: %d mismatches (%d hard)' % (len(mism), len(hard)))
@@ -1709,7 +2427,8 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
     fin = {}
     for i, nn in enumerate(cl.names):
         c = cl.conn(i, 30)
-        fin[nn] = {'dbsize': c.cmd('DBSIZE'), 'used_memory_human': parse_info(c.cmd('INFO', 'memory')).get('used_memory_human')}
+        fin[nn] = {'dbsize': c.cmd('DBSIZE'), 'used_memory_human': parse_info(c.cmd('INFO', 'memory')).get('used_memory_human'),
+                   'keyspace': {k: v.split(',')[0] for k, v in parse_info(c.cmd('INFO', 'keyspace')).items()}}
         c.close()
     S['final'] = fin
     logs = check_logs(cl, flog)
@@ -1741,7 +2460,7 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
     unexplained_total = 0
     for i, p in enumerate(probers):
         nn = cl.names[i]
-        wins = [(f['t'] - 1, f['end'] + 3) for f in flog if f['node'] == nn and f['kind'] in ('sleep', 'kill')]
+        wins = [(f['t'] - 1, f['end'] + 3) for f in flog if f['node'] == nn and stall_fault(f)]
         pings = [r[1] for r in p.rows]
         infos = [r[2] for r in p.rows]
         slow = []
@@ -1768,6 +2487,8 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
         chk['model'] = {'status': 'FAIL', 'msg': '%d mismatches' % len(hard)}
     chk['key-diff'] = {'status': 'PASS' if diff['diff_count'] == 0 else 'FAIL',
                        'msg': '%d keys compared, %d differ, %d only on some nodes' % (diff['total_keys'], diff['diff_count'], diff['only_on_some_nodes'])}
+    chk['functions'] = {'status': 'PASS' if fok else 'FAIL',
+                        'msg': 'same libraries on all nodes: %s' % flibs if fok else 'libraries differ: %s' % flibs}
     bad = {nn: {p: c for p, c in v['counts'].items() if c} for nn, v in logs.items() if 'counts' in v}
     bad = {k: v for k, v in bad.items() if v}
     chk['logs'] = {'status': 'PASS' if not bad else 'FAIL', 'msg': 'clean' if not bad else 'suspect lines: %s' % bad}
