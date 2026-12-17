@@ -166,7 +166,9 @@ def classify(msg, family):
     """Classify an error reply as expected, fault or unexpected."""
     if BAD_ERR.search(msg) and not msg.startswith('MMNOREPL swapdb'):
         return 'unexpected'
-    if FAULTS_ON and msg.startswith(('LOADING', 'MASTERDOWN', 'ERR Function not found')):
+    if FAULTS_ON and msg.startswith(('LOADING', 'MASTERDOWN')):
+        return 'fault'
+    if FAULTS_ON and family == 'model' and msg.startswith('ERR Function not found'):
         return 'fault'
     if family == 'chaos' and (EXPECTED_ERR.match(msg) or msg.startswith('MMNOREPL swapdb')):
         return 'expected'
@@ -1653,7 +1655,7 @@ class Faults(threading.Thread):
             ok, _ = cl.ready(i, 120)
             f['detail'] = 'relink %s:%s (REMOVE -> %s, ADD -> %s), ready=%s' % (cm[2], cm[3], r1, r2, ok)
         t = time.time()
-        while self.sync_full() <= before and time.time() - t < 20:
+        while self.sync_full() <= before and time.time() - t < 60:
             time.sleep(0.5)
         f['detail'] += ', sync_full +%d' % (self.sync_full() - before)
 
