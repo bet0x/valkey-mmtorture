@@ -179,6 +179,9 @@ also moves them back. `FLUSHDB` uses db 1 to 3. Thus the model keys stay correct
 `SWAPDB` does not replicate between MM nodes. The server refuses it with `MMNOREPL`, also in `MULTI`, and the harness
 counts this error as expected.
 
+On an MM node, a client `XSETID` that is lower than the last ID of the stream gets an error that names
+multi-master. The harness counts this error as expected.
+
 ### Functions
 
 At the start, the harness loads two libraries on node a: `mmtm` (for the model keys) and `mmt` (for the chaos keys).
@@ -192,7 +195,7 @@ On chaos keys, the harness expects errors such as `WRONGTYPE`, `no such key`, `N
 `not an integer`. All other errors fail the run, for example:
 
 - any error on a model key
-- an error that names MM, replay, clock or multi-master (but the harness expects `MMNOREPL` of `SWAPDB`)
+- an error that names MM, replay, clock or multi-master (but the harness expects `MMNOREPL` of `SWAPDB` and the MM error of a lower `XSETID`)
 - a closed connection
 
 With `--faults`, `LOADING` and `MASTERDOWN` count as fault errors, and `Function not found` on a model key also counts

@@ -151,6 +151,7 @@ EXPECTED_ERR = re.compile(
     r'|ERR The ID specified in XSETID|ERR The entries_added specified in XSETID|ERR could not decode requested zset member|ERR member \S+ does not exist'
     r'|ERR DB index is out of range)')
 BAD_ERR = re.compile(r'\bMM\w*|(?i:replay|clock|multi-?master|connection closed)')
+MM_REFUSALS = ('MMNOREPL swapdb', 'ERR The ID specified in XSETID is smaller than the last ID of the stream (multi-master)')
 
 
 def err_prefix(msg):
@@ -164,13 +165,13 @@ def err_prefix(msg):
 
 def classify(msg, family):
     """Classify an error reply as expected, fault or unexpected."""
-    if BAD_ERR.search(msg) and not msg.startswith('MMNOREPL swapdb'):
+    if BAD_ERR.search(msg) and not msg.startswith(MM_REFUSALS):
         return 'unexpected'
     if FAULTS_ON and msg.startswith(('LOADING', 'MASTERDOWN')):
         return 'fault'
     if FAULTS_ON and family == 'model' and msg.startswith('ERR Function not found'):
         return 'fault'
-    if family == 'chaos' and (EXPECTED_ERR.match(msg) or msg.startswith('MMNOREPL swapdb')):
+    if family == 'chaos' and (EXPECTED_ERR.match(msg) or msg.startswith(MM_REFUSALS)):
         return 'expected'
     return 'unexpected'
 
