@@ -2404,11 +2404,22 @@ def main_thread_stack(lines, start):
     return '\n'.join(out)
 
 
-def check_logs(cl, faults, before=None):
+HARNESS_DEBUG_FUNCS = ('computeDatasetDigest', 'xorObjectDigest', 'replicationMMDigestCheck')
+
+
+def harness_debug_stack(main):
+    """Return True if the main thread stack shows a DEBUG command that the harness sends itself."""
+    return 'debugCommand' in main and any(f in main for f in HARNESS_DEBUG_FUNCS)
+
+
+def check_logs(cl, faults, before=None, check_from=None):
     """Find suspect lines in the node logs. A WATCHDOG line in a DEBUG SLEEP or kill window of that node is explained.
     A WATCHDOG line with rdbLoad in the main thread stack is a blocking RDB load (a full sync): the load serves events,
     but it does not reset the watchdog timer. It is counted apart, and the probes check the real stall. A WATCHDOG
-    line with computeDatasetDigest in the main thread stack is the DEBUG DIGEST of the harness, and it is explained.
+    line with debugCommand in the main thread stack and computeDatasetDigest (DEBUG DIGEST), xorObjectDigest (DEBUG
+    DIGEST-VALUE of the key diff) or replicationMMDigestCheck (DEBUG MM-DIGEST-CHECK) is a DEBUG command that only the
+    harness sends, and it is explained. With 'check_from' (a time), it is explained only from that second on (the check
+    phase after the load); without it, in all the run. A WATCHDOG line of another debugCommand is not explained.
     With 'before' (a time), a WATCHDOG line of an earlier second is counted apart: a stall of the setup."""
     res = {}
     for i, nn in enumerate(cl.names):
@@ -2450,7 +2461,7 @@ def check_logs(cl, faults, before=None):
                         if 'rdbLoad' in main:
                             in_load += 1
                             continue
-                        if 'computeDatasetDigest' in main:
+                        if harness_debug_stack(main) and (not check_from or (lastts and lastts >= int(check_from))):
                             own_digest += 1
                             continue
                     cnt[p] += 1
@@ -2548,7 +2559,7 @@ def render_text(S):
     L.append('Logs')
     for nn, v in S['logs'].items():
         if 'counts' in v:
-            L.append('  %s: %s (watchdog explained by fault: %d, in an RDB load: %d, in a harness DEBUG DIGEST: %d)' % (
+            L.append('  %s: %s (watchdog explained by fault: %d, in an RDB load: %d, in a harness DEBUG command, info: %d)' % (
                 nn, v['counts'], v['watchdog_explained_by_fault'], v['watchdog_in_rdb_load'],
                 v['watchdog_in_harness_digest']))
             for p, ls in v['first'].items():
@@ -4699,6 +4710,7 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
         p.join(5)
     sampler.join(10)
     plog('load stopped, waiting for convergence')
+    t_check = time.time()
     kill_used = any(f['kind'] == 'kill' or f.get('killed') for f in flog)
 
     ok, first, last = wait_converge(cl, a.converge_timeout)
@@ -4747,7 +4759,7 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
                                                                                       len(mprobs)))
     S['model'] = {'mismatches': mism, 'not_checked': mprobs, 'keys': {'num': len(model.num), 'sets': len(model.sets)}}
     S['final'] = final_dataset(cl)
-    logs = check_logs(cl, flog)
+    logs = check_logs(cl, flog, check_from=t_check)
     S['logs'] = logs
 
     tot, per = error_tables(results)

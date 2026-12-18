@@ -229,8 +229,11 @@ as a fault error. A node that restarts has no data and no functions until its fu
    - With `rdbLoad`, the line is a blocking RDB load of a full sync. The load serves events, but it does not reset the
      watchdog timer. The harness counts these lines apart and does not fail the run for them. The probes find a real
      stall.
-   - With `computeDatasetDigest`, the line is the `DEBUG DIGEST` that the harness sends at the end. The harness
-     counts these lines apart and does not fail the run for them.
+   - With `debugCommand` and one of `computeDatasetDigest` (`DEBUG DIGEST`), `xorObjectDigest` (`DEBUG DIGEST-VALUE`
+     of the key diff) or `replicationMMDigestCheck` (`DEBUG MM-DIGEST-CHECK`), the line is a `DEBUG` command that the
+     harness sends in its check phase (after the load stops). The harness counts these lines apart, shows their
+     number in the summary, and does not fail the run for them. A line of this kind before the check phase, or of
+     another `debugCommand`, fails the run.
    - Any other `WATCHDOG` line fails the run, also a stall in the merge after the RDB load.
 7. **Errors.** See [Errors](#errors).
 
