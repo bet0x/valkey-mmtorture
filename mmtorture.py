@@ -9,7 +9,9 @@ import array
 import collections
 import json
 import multiprocessing as mp
+import multiprocessing.connection
 import os
+import queue
 import random
 import shutil
 import re
@@ -1523,20 +1525,24 @@ class Prober(threading.Thread):
 class Sampler(threading.Thread):
     """Write INFO sections of each node to samples.jsonl every few seconds."""
 
-    def __init__(self, cl, path, stop, interval=5.0):
+    def __init__(self, cl, path, stop, interval=5.0, sections=('multimaster', 'replication', 'memory')):
         super().__init__(daemon=True)
         self.cl = cl
         self.path = path
         self.stop_ev = stop
         self.interval = interval
+        self.sections = sections
+        self.label = None
 
     def sample(self):
         with open(self.path, 'a') as f:
             for i in range(self.cl.a.nodes):
                 row = {'t': time.time(), 'node': self.cl.names[i]}
+                if self.label:
+                    row['label'] = self.label
                 try:
                     c = self.cl.conn(i, 10)
-                    for sec in ('multimaster', 'replication', 'memory'):
+                    for sec in self.sections:
                         row[sec] = parse_info(c.cmd('INFO', sec))
                     c.close()
                 except (OSError, ConnectionError) as e:
@@ -2116,11 +2122,12 @@ def main_thread_stack(lines, start):
     return '\n'.join(out)
 
 
-def check_logs(cl, faults):
+def check_logs(cl, faults, before=None):
     """Find suspect lines in the node logs. A WATCHDOG line in a DEBUG SLEEP or kill window of that node is explained.
     A WATCHDOG line with rdbLoad in the main thread stack is a blocking RDB load (a full sync): the load serves events,
     but it does not reset the watchdog timer. It is counted apart, and the probes check the real stall. A WATCHDOG
-    line with computeDatasetDigest in the main thread stack is the DEBUG DIGEST of the harness, and it is explained."""
+    line with computeDatasetDigest in the main thread stack is the DEBUG DIGEST of the harness, and it is explained.
+    With 'before' (a time), a WATCHDOG line of an earlier second is counted apart: a stall of the setup."""
     res = {}
     for i, nn in enumerate(cl.names):
         path = os.path.join(cl.dirs[i], 'log')
@@ -2129,6 +2136,7 @@ def check_logs(cl, faults):
         explained = 0
         in_load = 0
         own_digest = 0
+        early = 0
         wins = [(f['t'] - 2, f['end'] + 4) for f in faults if f['node'] == nn and stall_fault(f)]
         try:
             with open(path, errors='replace') as f:
@@ -2152,6 +2160,9 @@ def check_logs(cl, faults):
                     if p == 'WATCHDOG' and lastts and any(a <= lastts <= b for a, b in wins):
                         explained += 1
                         continue
+                    if p == 'WATCHDOG' and before and lastts and lastts < int(before):
+                        early += 1
+                        continue
                     if p == 'WATCHDOG':
                         main = main_thread_stack(lines, li)
                         if 'rdbLoad' in main:
@@ -2164,7 +2175,7 @@ def check_logs(cl, faults):
                     if len(first[p]) < 3:
                         first[p].append(ln[:300])
         res[nn] = {'counts': cnt, 'first': first, 'watchdog_explained_by_fault': explained, 'watchdog_in_rdb_load': in_load,
-                   'watchdog_in_harness_digest': own_digest,
+                   'watchdog_in_harness_digest': own_digest, 'watchdog_before': early,
                    'lines': len(lines)}
     return res
 
@@ -2262,6 +2273,1754 @@ def render_text(S):
     return '\n'.join(L) + '\n'
 
 
+BENCH_PRE = 'bench:'
+HFLOATS = ['0.5', '-0.25', '1', '-0.5', '0.25', '1.5', '-0.75']
+M64 = 0xFFFFFFFFFFFFFFFF
+HLL_REGS = 16384
+GEO_LAT_MIN, GEO_LAT_MAX = -85.05112878, 85.05112878
+
+
+def murmur64a(data, seed=0xadc83b19):
+    """Return MurmurHash64A of the bytes, as the HyperLogLog of the server computes it (little-endian path)."""
+    m = 0xc6a4a7935bd1e995
+    n = len(data)
+    h = (seed ^ (n * m)) & M64
+    nb = n - (n & 7)
+    for i in range(0, nb, 8):
+        k = (int.from_bytes(data[i:i + 8], 'little') * m) & M64
+        k ^= k >> 47
+        k = (k * m) & M64
+        h = ((h ^ k) * m) & M64
+    if n & 7:
+        h = ((h ^ int.from_bytes(data[nb:], 'little')) * m) & M64
+    h ^= h >> 47
+    h = (h * m) & M64
+    return h ^ (h >> 47)
+
+
+def hll_pat(ele):
+    """Return the register index and the count of an element, as hllPatLen() of the server."""
+    h = murmur64a(ele.encode('latin-1'))
+    idx = h & (HLL_REGS - 1)
+    h = (h >> 14) | (1 << 50)
+    return idx, (h & -h).bit_length()
+
+
+def hll_decode(raw):
+    """Return the 16384 registers of a dense or sparse HyperLogLog string, or None if the string is not one."""
+    b = raw.encode('latin-1')
+    if len(b) < 16 or b[:4] != b'HYLL' or b[4] not in (0, 1):
+        return None
+    p = b[16:]
+    regs = bytearray(HLL_REGS)
+    if b[4] == 0:
+        if len(p) < HLL_REGS * 6 // 8:
+            return None
+        p += b'\0'
+        for i in range(HLL_REGS):
+            byte, fb = (i * 6) >> 3, (i * 6) & 7
+            regs[i] = ((p[byte] >> fb) | (p[byte + 1] << (8 - fb))) & 63
+        return regs
+    idx = i = 0
+    while i < len(p):
+        c = p[i]
+        if c & 0xc0 == 0:
+            idx += (c & 0x3f) + 1
+            i += 1
+        elif c & 0xc0 == 0x40:
+            if i + 1 >= len(p):
+                return None
+            idx += (((c & 0x3f) << 8) | p[i + 1]) + 1
+            i += 2
+        else:
+            n = (c & 3) + 1
+            if idx + n > HLL_REGS:
+                return None
+            regs[idx:idx + n] = bytes([((c >> 2) & 0x1f) + 1]) * n
+            idx += n
+            i += 1
+    return regs if idx == HLL_REGS else None
+
+
+def spread32(v):
+    v &= 0xFFFFFFFF
+    v = (v | (v << 16)) & 0x0000FFFF0000FFFF
+    v = (v | (v << 8)) & 0x00FF00FF00FF00FF
+    v = (v | (v << 4)) & 0x0F0F0F0F0F0F0F0F
+    v = (v | (v << 2)) & 0x3333333333333333
+    return (v | (v << 1)) & 0x5555555555555555
+
+
+def geo_score(lon, lat):
+    """Return the 52-bit geohash score that GEOADD stores for a longitude and a latitude."""
+    la = (lat - GEO_LAT_MIN) / (GEO_LAT_MAX - GEO_LAT_MIN) * (1 << 26)
+    lo = (lon - (-180.0)) / (180.0 - (-180.0)) * (1 << 26)
+    return spread32(int(la)) | (spread32(int(lo)) << 1)
+
+
+class BModel:
+    """The effect of the acknowledged writes of the bench, for the integrity check. A write with a lost reply is a
+    'maybe' write: the check accepts the state with it and the state without it."""
+
+    def __init__(self):
+        self.reg = {}
+        self.regm = {}
+        self.num = {}
+        self.toks = {}
+        self.rm = {}
+        self.mpop = collections.Counter()
+        self.order = {}
+        self.ids = {}
+        self.hll = {}
+        self.notes = collections.Counter()
+
+    def put(self, elem, meta, val):
+        cid, seq, ts, ta, acked = meta
+        if not acked:
+            self.regm.setdefault(elem, set()).add(val)
+            return
+        d = self.reg.setdefault(elem, {})
+        cur = d.get(cid)
+        if cur is None or seq > cur[0]:
+            d[cid] = (seq, ts, ta, val)
+
+    def add(self, elem, d, acked):
+        e = self.num.setdefault(elem, [0, 0, 0, 0])
+        if acked:
+            e[0] += d
+            e[3] += 1
+        elif d > 0:
+            e[1] += d
+        else:
+            e[2] += d
+
+    def tok(self, key, t, acked):
+        self.toks.setdefault(key, [set(), set()])[0 if acked else 1].add(t)
+
+    def remove(self, key, x, acked):
+        self.rm.setdefault(key, [set(), set()])[0 if acked else 1].add(x)
+
+    def seq(self, key, cid, end, t):
+        self.order.setdefault((key, cid), []).append((end, t))
+
+    def hll_add(self, key, ele, acked):
+        idx, cnt = hll_pat(ele)
+        d = self.hll.setdefault(key, [{}, {}])[0 if acked else 1]
+        if d.get(idx, 0) < cnt:
+            d[idx] = cnt
+
+    def merge(self, o):
+        for e, d in o.reg.items():
+            self.reg.setdefault(e, {}).update(d)
+        for e, s in o.regm.items():
+            self.regm.setdefault(e, set()).update(s)
+        for e, v in o.num.items():
+            x = self.num.setdefault(e, [0, 0, 0, 0])
+            for i in range(4):
+                x[i] += v[i]
+        for d, od in ((self.toks, o.toks), (self.rm, o.rm)):
+            for k, v in od.items():
+                x = d.setdefault(k, [set(), set()])
+                x[0] |= v[0]
+                x[1] |= v[1]
+        self.mpop.update(o.mpop)
+        self.order.update(o.order)
+        for k, v in o.ids.items():
+            self.ids.setdefault(k, {}).update(v)
+        for k, v in o.hll.items():
+            x = self.hll.setdefault(k, [{}, {}])
+            for j in (0, 1):
+                xd = x[j]
+                for idx, c in v[j].items():
+                    if xd.get(idx, 0) < c:
+                        xd[idx] = c
+        self.notes.update(o.notes)
+
+    def keys(self):
+        """Return the sorted names of all keys that a write named."""
+        ks = {e[0] for e in self.reg} | {e[0] for e in self.regm} | {e[0] for e in self.num}
+        ks |= set(self.toks) | set(self.rm) | set(self.ids) | set(self.hll) | set(self.mpop)
+        return sorted(ks)
+
+    def candidates(self):
+        """Return {element: set of values that the final state can have}. A write is a candidate if no acknowledged
+        write of the same node to the same element is surely newer: a later write on the same connection, or a write
+        that the node got after it acknowledged this one (the clock of one node only goes up). A maybe write is always
+        a candidate, and an element with only maybe writes can also be absent."""
+        out = {}
+        for e, d in self.reg.items():
+            items = list(d.items())
+            c = set()
+            for cid, (seq, ts, ta, val) in items:
+                if not any(c2[0] == cid[0] and c2 != cid and r2[1] > ta for c2, r2 in items):
+                    c.add(val)
+            out[e] = c
+        for e, vals in self.regm.items():
+            s = out.setdefault(e, set())
+            if e not in self.reg:
+                s.add(None)
+            s.update(vals)
+        return out
+
+    def num_specs(self, must=True, mod=0):
+        """Return {element: (expected, low, high, must exist, modulus)} of the counter elements."""
+        return {e: (v[0], v[0] + v[2], v[0] + v[1], must and v[3] > 0, mod) for e, v in self.num.items()}
+
+
+def flat_name(x):
+    """Return the parts of a key or element name as strings, without empty parts."""
+    if isinstance(x, (tuple, list)):
+        return [p for y in x for p in flat_name(y)]
+    return [str(x)] if x != '' else []
+
+
+class Probs:
+    """The problems that the integrity check found on one node: a count and a few examples of each kind."""
+
+    def __init__(self):
+        self.n = collections.Counter()
+        self.ex = collections.defaultdict(list)
+
+    def add(self, kind, where, msg, count=1):
+        self.n[kind] += count
+        if len(self.ex[kind]) < 5:
+            self.ex[kind].append('%s: %s' % (' '.join(flat_name(where)), msg))
+
+
+def show_vals(c):
+    v = sorted(('(absent)' if x is None else fmt(x, 30)) for x in c)
+    return '{%s%s}' % (', '.join(v[:4]), ', ...%d more' % (len(v) - 4) if len(v) > 4 else '')
+
+
+def reg_cmp(P, e, got, c):
+    """Compare a last-write-wins element with its candidate values."""
+    if got is None:
+        if None not in c:
+            P.add('missing', e, 'absent; the last writes set %s' % show_vals(c))
+        return
+    if got in c:
+        return
+    if not c - {None}:
+        P.add('unexpected', e, '%s is present; the last writes removed it' % fmt(got, 40))
+    else:
+        P.add('wrong', e, 'got %s; the last writes set %s' % (fmt(got, 40), show_vals(c)))
+
+
+def num_cmp(P, e, got, s):
+    """Compare a counter element with the sum of the acknowledged increments (a range with maybe writes)."""
+    exp, lo, hi, must, mod = s
+    want = str(exp) if lo == hi else '%d..%d' % (lo, hi)
+    if got is None:
+        if not mod:
+            if must:
+                P.add('missing', e, 'absent; expected %s' % want)
+            return
+        got = 0
+    ok = (got - lo) % mod <= hi - lo if mod else lo - 1e-9 <= got <= hi + 1e-9
+    if not ok:
+        P.add('wrong', e, 'got %s; expected %s%s' % (got, want, ' modulo %d' % mod if mod else ''))
+
+
+def elem_check(P, snap, cands, nums):
+    """Check a snapshot {key: {element: value}} against last-write-wins elements and counter elements."""
+    seen = set()
+    for k, fm in snap.items():
+        if isinstance(fm, RErr):
+            P.add('wrong', k, 'read error: %s' % fm)
+            continue
+        for f, v in fm.items():
+            e = (k, f)
+            seen.add(e)
+            if e in nums:
+                num_cmp(P, e, v, nums[e])
+            elif e in cands:
+                reg_cmp(P, e, v, cands[e])
+            else:
+                P.add('unexpected', e, 'never written: %s' % fmt(v, 40))
+    for e, c in cands.items():
+        if e not in seen and not isinstance(snap.get(e[0]), RErr):
+            reg_cmp(P, e, None, c)
+    for e, s in nums.items():
+        if e not in seen and not isinstance(snap.get(e[0]), RErr):
+            num_cmp(P, e, None, s)
+
+
+def order_check(P, k, pos, seqs):
+    """Each connection pushed its tail tokens in order and its head tokens in reverse order: the remaining tokens of
+    one connection must keep this order."""
+    for cid, seq in seqs:
+        last_r, last_l = -1, None
+        for end, t in seq:
+            p = pos.get(t)
+            if p is None:
+                continue
+            if end == 'R':
+                if p <= last_r:
+                    P.add('order', k, 'token %s of connection %s is before an older tail token' % (t, '.'.join(map(str, cid))))
+                last_r = p
+            else:
+                if last_l is not None and p >= last_l:
+                    P.add('order', k, 'token %s of connection %s is after an older head token' % (t, '.'.join(map(str, cid))))
+                last_l = p
+
+
+def bulk_get(c, keys):
+    """Return {key: value} for string keys. A key that SCAN found and GET does not give has another type."""
+    out = {}
+    for s in range(0, len(keys), 500):
+        ch = keys[s:s + 500]
+        r = c.cmd('MGET', *ch)
+        for k, v in zip(ch, r):
+            out[k] = RErr('WRONGTYPE the key is not a string') if v is None else v
+    return out
+
+
+def piped(c, keys, mk):
+    """Return {key: reply} of one read command for each key, in pipelines of 200."""
+    out = {}
+    for s in range(0, len(keys), 200):
+        ch = keys[s:s + 200]
+        for k, r in zip(ch, c.pipe([mk(k) for k in ch])):
+            out[k] = r
+    return out
+
+
+class BOp:
+    __slots__ = ('name', 'cmd', 'rec', 'probe', 'rm')
+
+    def __init__(self, name, cmd, rec, probe=None, rm=None):
+        self.name = name
+        self.cmd = cmd
+        self.rec = rec
+        self.probe = probe
+        self.rm = rm
+
+
+class BType:
+    """One data type of the bench: the write mix, the visibility probe, the read of a node and the integrity check.
+    The keys are 'bench:<type>:<n>'. A token is unique in the run: '<node><client>.<n>', with 'P' for a probe."""
+    name = ''
+    mix = ()
+    umix = None
+    vis = True
+    need = None
+
+    def __init__(self, bc, node, client, seed):
+        self.r = random.Random(seed)
+        self.bc = bc
+        self.node = node
+        self.W = bc['nodes'] * bc['clients']
+        self.w = node * bc['clients'] + client
+        self.nk = bc['keys']
+        self.nf = bc['fields']
+        self.nc = max(1, self.nf // 4)
+        self.n = 0
+        self.pn = 0
+        self.tag = '%s%d' % (chr(ord('a') + node), client)
+        self.unique = bc.get('unique', False)
+        mix = bc['mix'][self.name]
+        self.ops = [o for o, w in mix if w > 0]
+        self.wts = [w for _, w in mix if w > 0]
+        self.sample = bc['vis_sample'] if self.vis else 0
+
+    def key(self):
+        return '%s%s:%d' % (BENCH_PRE, self.name, self.r.randrange(self.nk))
+
+    def tok(self, probe=False):
+        self.n += 1
+        return '%s%s.%d' % (self.tag, 'P' if probe else '', self.n)
+
+    def puniq(self):
+        self.pn += 1
+        return self.pn * self.W + self.w
+
+    def uniq(self):
+        self.n += 1
+        return self.n * self.W + self.w
+
+    def next(self):
+        name = self.ops[0] if len(self.ops) == 1 else self.r.choices(self.ops, self.wts)[0]
+        probe = self.sample > 0 and self.r.random() < self.sample
+        return self.make_u(name, probe) if self.unique else self.make(name, probe)
+
+    def make(self, name, probe):
+        raise NotImplementedError
+
+    def make_u(self, name, probe):
+        """A write of the --unique mode: it adds a new element that no other write changes. A probe follows the
+        element of the write itself."""
+        return self.make(name, probe)
+
+    @classmethod
+    def mix_for(cls, unique):
+        return cls.umix if unique and cls.umix is not None else cls.mix
+
+    @classmethod
+    def prepare(cls, m, bc):
+        return {'cands': m.candidates(), 'nums': m.num_specs()}
+
+    @classmethod
+    def check(cls, P, m, prep, snap):
+        elem_check(P, snap, prep['cands'], prep['nums'])
+
+    @classmethod
+    def size(cls, snap):
+        return sum(len(v) for v in snap.values() if isinstance(v, (dict, list)))
+
+
+class TString(BType):
+    name = 'string'
+    mix = (('SET', 80), ('MSET', 10), ('DEL', 10))
+    umix = (('SET', 100),)
+
+    def make_u(self, name, probe):
+        t = self.tok(probe)
+        k = '%s%s:u:%s' % (BENCH_PRE, self.name, t)
+        return BOp('SET', ['SET', k, t], lambda m, rep, mt: m.put((k, ''), mt, t),
+                   (lambda rep: (['GET', k], ('eq', t), t)) if probe else None)
+
+    def make(self, name, probe):
+        if probe:
+            t = self.tok(True)
+            k = '%s%s:p:%s' % (BENCH_PRE, self.name, t)
+            return BOp('SET', ['SET', k, t], lambda m, rep, mt: m.put((k, ''), mt, t),
+                       lambda rep: (['GET', k], ('eq', t), t))
+        if name == 'SET':
+            k, t = self.key(), self.tok()
+            return BOp(name, ['SET', k, t], lambda m, rep, mt: m.put((k, ''), mt, t))
+        if name == 'MSET':
+            ks = sorted({self.key() for _ in range(2)})
+            t = self.tok()
+            kv = [(k, '%s/%d' % (t, j)) for j, k in enumerate(ks)]
+
+            def rec(m, rep, mt):
+                for k, v in kv:
+                    m.put((k, ''), mt, v)
+            return BOp(name, ['MSET'] + [x for p in kv for x in p], rec)
+        k = self.key()
+        return BOp(name, ['DEL', k], lambda m, rep, mt: m.put((k, ''), mt, None))
+
+    @classmethod
+    def read(cls, c, keys):
+        return {k: (v if isinstance(v, RErr) else {'': v}) for k, v in bulk_get(c, keys).items()}
+
+    @classmethod
+    def size(cls, snap):
+        return len(snap)
+
+
+class TCounter(BType):
+    name = 'counter'
+    mix = (('INCR', 40), ('INCRBY', 30), ('DECR', 10), ('DECRBY', 20))
+    vis = False
+
+    def make(self, name, probe):
+        k, d = self.key(), self.r.randint(1, 9)
+        cmd, delta = {'INCR': (['INCR', k], 1), 'INCRBY': (['INCRBY', k, d], d), 'DECR': (['DECR', k], -1),
+                      'DECRBY': (['DECRBY', k, d], -d), 'INCREX': (['INCREX', k], 1),
+                      'INCREX.BYINT': (['INCREX', k, 'BYINT', d - 4], d - 4)}[name]
+        return BOp(name, cmd, lambda m, rep, mt: m.add((k, ''), delta, mt[4]))
+
+    @classmethod
+    def read(cls, c, keys):
+        out = {}
+        for k, v in bulk_get(c, keys).items():
+            try:
+                out[k] = v if isinstance(v, RErr) else {'': int(v)}
+            except ValueError:
+                out[k] = RErr('not an integer: %s' % fmt(v, 30))
+        return out
+
+    @classmethod
+    def size(cls, snap):
+        return len(snap)
+
+
+class TIncrex(TCounter):
+    name = 'increx'
+    mix = (('INCREX.BYINT', 70), ('INCREX', 30))
+    need = 'INCREX'
+
+
+class THash(BType):
+    name = 'hash'
+    mix = (('HSET', 55), ('HINCRBY', 25), ('HDEL', 20))
+    umix = (('HSET', 25), ('HSETNX', 25), ('HINCRBY', 25), ('HINCRBYFLOAT', 25))
+
+    def make_u(self, name, probe):
+        k, t = self.key(), self.tok(probe)
+        f = 'u:' + t
+        if name == 'HINCRBY':
+            v = str(self.r.randint(1, 9))
+        elif name == 'HINCRBYFLOAT':
+            v = self.r.choice(HFLOATS)
+        else:
+            v = t
+        return BOp(name, [name, k, f, v], lambda m, rep, mt: m.put((k, f), mt, v),
+                   (lambda rep: (['HGET', k, f], ('eq', v), t)) if probe else None)
+
+    def make(self, name, probe):
+        k = self.key()
+        if probe:
+            t = self.tok(True)
+            f = 'p:' + t
+            return BOp('HSET', ['HSET', k, f, t], lambda m, rep, mt: m.put((k, f), mt, t),
+                       lambda rep: (['HGET', k, f], ('eq', t), t))
+        if name == 'HINCRBY':
+            f, d = 'n%d' % self.r.randrange(self.nc), self.r.randint(-3, 5)
+            return BOp(name, ['HINCRBY', k, f, d], lambda m, rep, mt: m.add((k, f), d, mt[4]))
+        f = 'f%d' % self.r.randrange(self.nf)
+        if name == 'HSET':
+            t = self.tok()
+            return BOp(name, ['HSET', k, f, t], lambda m, rep, mt: m.put((k, f), mt, t))
+        return BOp(name, ['HDEL', k, f], lambda m, rep, mt: m.put((k, f), mt, None))
+
+    @classmethod
+    def read(cls, c, keys):
+        out = {}
+        for k, r in piped(c, keys, lambda k: ['HGETALL', k]).items():
+            if isinstance(r, RErr):
+                out[k] = r
+                continue
+            h = {}
+            for j in range(0, len(r), 2):
+                f, v = r[j], r[j + 1]
+                if f.startswith('n'):
+                    try:
+                        v = int(v)
+                    except ValueError:
+                        pass
+                h[f] = v
+            out[k] = h
+        return out
+
+
+class TSet(BType):
+    name = 'set'
+    mix = (('SADD', 70), ('SREM', 30))
+    umix = (('SADD', 100),)
+
+    def make_u(self, name, probe):
+        k, t = self.key(), self.tok(probe)
+        x = 'u:' + t
+        return BOp(name, ['SADD', k, x], lambda m, rep, mt: m.put((k, x), mt, True),
+                   (lambda rep: (['SISMEMBER', k, x], ('eq', 1), t)) if probe else None)
+
+    def make(self, name, probe):
+        k = self.key()
+        if probe:
+            t = 'p:' + self.tok(True)
+            return BOp('SADD', ['SADD', k, t], lambda m, rep, mt: m.put((k, t), mt, True),
+                       lambda rep: (['SISMEMBER', k, t], ('eq', 1), t))
+        ms = sorted({'m%d' % self.r.randrange(self.nf) for _ in range(self.r.randint(1, 2))})
+        val = True if name == 'SADD' else None
+
+        def rec(m, rep, mt):
+            for x in ms:
+                m.put((k, x), mt, val)
+        return BOp(name, [name, k] + ms, rec)
+
+    @classmethod
+    def read(cls, c, keys):
+        return {k: (r if isinstance(r, RErr) else {x: True for x in r})
+                for k, r in piped(c, keys, lambda k: ['SMEMBERS', k]).items()}
+
+
+class TZset(BType):
+    name = 'zset'
+    mix = (('ZADD', 55), ('ZINCRBY', 25), ('ZREM', 20))
+    umix = (('ZADD', 50), ('ZINCRBY', 50))
+
+    def make_u(self, name, probe):
+        k, t = self.key(), self.tok(probe)
+        x = 'u:' + t
+        s = self.r.randint(1, 1000) if name == 'ZINCRBY' else self.r.randint(1, 1000000)
+        cmd = ['ZINCRBY', k, s, x] if name == 'ZINCRBY' else ['ZADD', k, s, x]
+        return BOp(name, cmd, lambda m, rep, mt: m.put((k, x), mt, float(s)),
+                   (lambda rep: (['ZSCORE', k, x], ('found',), t)) if probe else None)
+
+    def make(self, name, probe):
+        k = self.key()
+        if probe:
+            t = 'p:' + self.tok(True)
+            u = self.puniq()
+            return BOp('ZADD', ['ZADD', k, u, t], lambda m, rep, mt: m.put((k, t), mt, float(u)),
+                       lambda rep: (['ZSCORE', k, t], ('found',), t))
+        if name == 'ZINCRBY':
+            x, d = 'c%d' % self.r.randrange(self.nc), self.r.randint(-3, 5)
+            return BOp(name, ['ZINCRBY', k, d, x], lambda m, rep, mt: m.add((k, x), d, mt[4]))
+        x = 'm%d' % self.r.randrange(self.nf)
+        if name == 'ZADD':
+            self.n += 1
+            u = self.n * self.W + self.w
+            return BOp(name, ['ZADD', k, u, x], lambda m, rep, mt: m.put((k, x), mt, float(u)))
+        return BOp(name, ['ZREM', k, x], lambda m, rep, mt: m.put((k, x), mt, None))
+
+    @classmethod
+    def read(cls, c, keys):
+        out = {}
+        for k, r in piped(c, keys, lambda k: ['ZRANGE', k, 0, -1, 'WITHSCORES']).items():
+            out[k] = r if isinstance(r, RErr) else {r[j]: float(r[j + 1]) for j in range(0, len(r), 2)}
+        return out
+
+
+class TGeo(BType):
+    name = 'geo'
+    mix = (('GEOADD', 80), ('ZREM', 20))
+    umix = (('GEOADD', 100),)
+
+    def make_u(self, name, probe):
+        k, t = self.key(), self.tok(probe)
+        x = 'u:' + t
+        lon, lat = '%.6f' % self.r.uniform(-179.9, 179.9), '%.6f' % self.r.uniform(-84.9, 84.9)
+        sc = geo_score(float(lon), float(lat))
+        return BOp(name, ['GEOADD', k, lon, lat, x], lambda m, rep, mt: m.put((k, x), mt, sc),
+                   (lambda rep: (['ZSCORE', k, x], ('found',), t)) if probe else None)
+
+    def make(self, name, probe):
+        k = self.key()
+        if name == 'ZREM' and not probe:
+            x = 'm%d' % self.r.randrange(self.nf)
+            return BOp(name, ['ZREM', k, x], lambda m, rep, mt: m.put((k, x), mt, None))
+        lon, lat = '%.6f' % self.r.uniform(-179.9, 179.9), '%.6f' % self.r.uniform(-84.9, 84.9)
+        sc = geo_score(float(lon), float(lat))
+        if probe:
+            t = 'p:' + self.tok(True)
+            return BOp('GEOADD', ['GEOADD', k, lon, lat, t], lambda m, rep, mt: m.put((k, t), mt, sc),
+                       lambda rep: (['ZSCORE', k, t], ('found',), t))
+        x = 'm%d' % self.r.randrange(self.nf)
+        return BOp(name, ['GEOADD', k, lon, lat, x], lambda m, rep, mt: m.put((k, x), mt, sc))
+
+    @classmethod
+    def read(cls, c, keys):
+        out = {}
+        for k, r in piped(c, keys, lambda k: ['ZRANGE', k, 0, -1, 'WITHSCORES']).items():
+            out[k] = r if isinstance(r, RErr) else {r[j]: int(float(r[j + 1])) for j in range(0, len(r), 2)}
+        return out
+
+
+class TPathHash(BType):
+    name = 'pathhash'
+    mix = (('PHSET', 75), ('PHDEL', 25))
+    umix = (('PHSET', 100),)
+    need = 'PHSET'
+
+    def make_u(self, name, probe):
+        k, t = self.key(), self.tok(probe)
+        p, f = PATHS[self.n % len(PATHS)], 'u:' + t
+        return BOp(name, ['PHSET', k, p, 'FIELDS', 1, f, t], lambda m, rep, mt: m.put((k, (p, f)), mt, t),
+                   (lambda rep: (['PHGET', k, p, f], ('eq', [t]), t)) if probe else None)
+
+    def make(self, name, probe):
+        k = self.key()
+        if probe:
+            t = self.tok(True)
+            f = 'p:' + t
+            return BOp('PHSET', ['PHSET', k, '/probe', 'FIELDS', 1, f, t],
+                       lambda m, rep, mt: m.put((k, ('/probe', f)), mt, t),
+                       lambda rep: (['PHGET', k, '/probe', f], ('eq', [t]), t))
+        j = self.r.randrange(self.nf)
+        p, f = PATHS[j % len(PATHS)], 'f%d' % (j // len(PATHS))
+        if name == 'PHSET':
+            t = self.tok()
+            return BOp(name, ['PHSET', k, p, 'FIELDS', 1, f, t], lambda m, rep, mt: m.put((k, (p, f)), mt, t))
+        return BOp(name, ['PHDEL', k, p, f], lambda m, rep, mt: m.put((k, (p, f)), mt, None))
+
+    @classmethod
+    def read(cls, c, keys):
+        out = {}
+        for k in keys:
+            try:
+                out[k] = {(p, f): v for p, f, v in path_items(c, k)}
+            except (TypeError, IndexError) as e:
+                out[k] = RErr('read error %s' % e)
+        return out
+
+
+class TBitmap(BType):
+    name = 'bitmap'
+    mix = (('SETBIT.1', 80), ('SETBIT.0', 20))
+    umix = (('SETBIT.1', 100),)
+
+    def make_u(self, name, probe):
+        k, off = self.key(), self.uniq()
+        return BOp(name, ['SETBIT', k, off, 1], lambda m, rep, mt: m.put((k, off), mt, True),
+                   (lambda rep: (['GETBIT', k, off], ('eq', 1), str(off))) if probe else None)
+
+    def make(self, name, probe):
+        k = self.key()
+        if probe:
+            off = self.nf + self.puniq()
+            return BOp('SETBIT.1', ['SETBIT', k, off, 1], lambda m, rep, mt: m.put((k, off), mt, True),
+                       lambda rep: (['GETBIT', k, off], ('eq', 1), str(off)))
+        off = self.r.randrange(self.nf)
+        val = True if name == 'SETBIT.1' else None
+        return BOp(name, ['SETBIT', k, off, 1 if val else 0], lambda m, rep, mt: m.put((k, off), mt, val))
+
+    @classmethod
+    def read(cls, c, keys):
+        out = {}
+        for k, v in bulk_get(c, keys).items():
+            if isinstance(v, RErr):
+                out[k] = v
+                continue
+            bits = {}
+            for i, ch in enumerate(v.encode('latin-1')):
+                if ch:
+                    for j in range(8):
+                        if ch & (0x80 >> j):
+                            bits[i * 8 + j] = True
+            out[k] = bits
+        return out
+
+
+class TBitfield(BType):
+    """Multi-key mode: u16 slots. --unique mode: u8 slots, as the external load tool."""
+    name = 'bitfield'
+    mix = (('BITFIELD.INCRBY', 65), ('BITFIELD.SET', 35))
+    umix = (('BITFIELD.SET', 50), ('BITFIELD.INCRBY', 50))
+    width = 16
+
+    def make_u(self, name, probe):
+        k, slot = self.key(), self.uniq()
+        sub, v = ('INCRBY', self.r.randint(1, 200)) if name == 'BITFIELD.INCRBY' else ('SET', self.r.randint(1, 255))
+        return BOp(name, ['BITFIELD', k, sub, 'u8', '#%d' % slot, v], lambda m, rep, mt: m.put((k, slot), mt, v),
+                   (lambda rep: (['BITFIELD_RO', k, 'GET', 'u8', '#%d' % slot], ('eq', [v]), str(slot)))
+                   if probe else None)
+
+    def make(self, name, probe):
+        k = self.key()
+        if probe:
+            u = self.puniq()
+            slot, v = 2 * self.nf + u, 1 + u % 65535
+            return BOp('BITFIELD.SET', ['BITFIELD', k, 'SET', 'u16', '#%d' % slot, v],
+                       lambda m, rep, mt: m.put((k, slot), mt, v),
+                       lambda rep: (['BITFIELD_RO', k, 'GET', 'u16', '#%d' % slot], ('eq', [v]), str(slot)))
+        if name == 'BITFIELD.INCRBY':
+            slot, d = self.r.randrange(self.nf), self.r.randint(-300, 600)
+            return BOp(name, ['BITFIELD', k, 'INCRBY', 'u16', '#%d' % slot, d],
+                       lambda m, rep, mt: m.add((k, slot), d, mt[4]))
+        slot, v = self.nf + self.r.randrange(self.nf), self.r.randint(1, 65535)
+        return BOp(name, ['BITFIELD', k, 'SET', 'u16', '#%d' % slot, v], lambda m, rep, mt: m.put((k, slot), mt, v))
+
+    @classmethod
+    def prepare(cls, m, bc):
+        return {'cands': m.candidates(), 'nums': m.num_specs(must=False, mod=65536)}
+
+    @classmethod
+    def read(cls, c, keys):
+        out = {}
+        for k, v in bulk_get(c, keys).items():
+            if isinstance(v, RErr):
+                out[k] = v
+                continue
+            b = v.encode('latin-1')
+            if cls.width == 8:
+                out[k] = {i: x for i, x in enumerate(b) if x}
+                continue
+            if len(b) & 1:
+                b += b'\0'
+            out[k] = {i: (b[2 * i] << 8) | b[2 * i + 1] for i in range(len(b) // 2) if b[2 * i] or b[2 * i + 1]}
+        return out
+
+
+class THll(BType):
+    name = 'hll'
+    mix = (('PFADD', 100),)
+    vis = False
+
+    def make_u(self, name, probe):
+        k = self.key()
+        es = [self.tok() for _ in range(self.r.randint(1, 3))]
+
+        def rec(m, rep, mt):
+            for e in es:
+                m.hll_add(k, e, mt[4])
+        return BOp(name, ['PFADD', k] + es, rec)
+
+    def make(self, name, probe):
+        k = self.key()
+        es = [self.tok() if self.r.random() < 0.5 else 'e%d' % self.r.randrange(self.nf * 16)
+              for _ in range(self.r.randint(1, 3))]
+
+        def rec(m, rep, mt):
+            for e in es:
+                m.hll_add(k, e, mt[4])
+        return BOp(name, ['PFADD', k] + es, rec)
+
+    @classmethod
+    def prepare(cls, m, bc):
+        return {}
+
+    @classmethod
+    def read(cls, c, keys):
+        return bulk_get(c, keys)
+
+    @classmethod
+    def check(cls, P, m, prep, snap):
+        for k in sorted(set(snap) | set(m.hll)):
+            raw = snap.get(k)
+            lo, mx = m.hll.get(k, [{}, {}])
+            if isinstance(raw, RErr):
+                P.add('wrong', k, 'read error: %s' % raw)
+                continue
+            if raw is None:
+                if lo:
+                    P.add('missing', k, 'key absent')
+                continue
+            if k not in m.hll:
+                P.add('unexpected', k, 'key never written')
+                continue
+            regs = hll_decode(raw)
+            if regs is None:
+                P.add('wrong', k, 'not a valid HyperLogLog (%d bytes)' % len(raw))
+                continue
+            low = high = 0
+            for idx in range(HLL_REGS):
+                v = regs[idx]
+                lv = lo.get(idx, 0)
+                if v < lv:
+                    low += 1
+                elif v > lv and v > mx.get(idx, 0):
+                    high += 1
+            if low:
+                P.add('missing', k, '%d registers are lower than the acknowledged elements give' % low, low)
+            if high:
+                P.add('unexpected', k, '%d registers are higher than the written elements give' % high, high)
+
+    @classmethod
+    def size(cls, snap):
+        return sum(1 for v in snap.values() if not isinstance(v, RErr))
+
+
+class TList(BType):
+    name = 'list'
+    mix = (('RPUSH', 35), ('LPUSH', 25), ('LPOP', 20), ('RPOP', 20))
+    umix = (('RPUSH', 60), ('LPUSH', 40))
+
+    def make(self, name, probe):
+        k = self.key()
+        if name in ('LPOP', 'RPOP') and not probe:
+            def rec(m, rep, mt):
+                if not mt[4]:
+                    m.mpop[k] += 1
+                elif rep is not None:
+                    m.remove(k, rep, True)
+            return BOp(name, [name, k], rec, rm=lambda rep: rep if isinstance(rep, str) and 'P.' in rep else None)
+        if probe:
+            name = 'RPUSH' if name in ('LPOP', 'RPOP') else name
+            ts = [self.tok(True)]
+        else:
+            ts = [self.tok() for _ in range(self.r.randint(1, 2))]
+        end = 'R' if name == 'RPUSH' else 'L'
+
+        def rec(m, rep, mt):
+            for t in ts:
+                m.tok(k, t, mt[4])
+                if mt[4]:
+                    m.seq(k, mt[0], end, t)
+        return BOp(name, [name, k] + ts, rec, (lambda rep: (['LPOS', k, ts[0]], ('found',), ts[0])) if probe else None)
+
+    @classmethod
+    def prepare(cls, m, bc):
+        seqs = collections.defaultdict(list)
+        for (k, cid), s in m.order.items():
+            seqs[k].append((cid, s))
+        return {'seqs': seqs}
+
+    @classmethod
+    def read(cls, c, keys):
+        return piped(c, keys, lambda k: ['LRANGE', k, 0, -1])
+
+    @classmethod
+    def check(cls, P, m, prep, snap):
+        for k in sorted(set(snap) | set(m.toks)):
+            got = snap.get(k, [])
+            if isinstance(got, RErr):
+                P.add('wrong', k, 'read error: %s' % got)
+                continue
+            acked, maybe = m.toks.get(k, [set(), set()])
+            popped = m.rm.get(k, [set(), set()])[0]
+            cnt = collections.Counter(got)
+            dup = sum(v - 1 for v in cnt.values() if v > 1)
+            if dup:
+                P.add('duplicate', k, '%d tokens more than once, e.g. %s' % (dup, [t for t, v in cnt.items() if v > 1][:3]), dup)
+            s = set(cnt)
+            extra = s - acked - maybe
+            if extra:
+                P.add('unexpected', k, '%d tokens never pushed, e.g. %s' % (len(extra), sorted(extra)[:3]), len(extra))
+            back = s & popped
+            if back:
+                P.add('unexpected', k, '%d popped tokens are present, e.g. %s' % (len(back), sorted(back)[:3]), len(back))
+            miss = acked - popped - s
+            if len(miss) > m.mpop.get(k, 0):
+                P.add('missing', k, '%d acknowledged tokens absent (%d pops with a lost reply), e.g. %s' % (
+                    len(miss), m.mpop.get(k, 0), sorted(miss)[:3]), len(miss) - m.mpop.get(k, 0))
+            order_check(P, k, {t: i for i, t in enumerate(got)}, prep['seqs'].get(k, []))
+
+
+class TStream(BType):
+    name = 'stream'
+    mix = (('XADD', 90), ('XDEL', 10))
+    umix = (('XADD', 100),)
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.own = collections.defaultdict(list)
+
+    def make(self, name, probe):
+        k = self.key()
+        if name == 'XDEL' and not probe and self.own[k]:
+            ids = self.own[k]
+            i = ids.pop(self.r.randrange(len(ids)))
+
+            def rec(m, rep, mt):
+                m.remove(k, i, mt[4])
+                if mt[4] and rep != 1:
+                    m.notes['XDEL of an own entry deleted %s entries' % rep] += 1
+            return BOp(name, ['XDEL', k, i], rec)
+        t = self.tok(probe)
+
+        def rec(m, rep, mt):
+            if not mt[4]:
+                m.tok(k, t, False)
+                return
+            m.ids.setdefault(k, {})[rep] = t
+            if not probe:
+                self.own[k].append(rep)
+        return BOp('XADD', ['XADD', k, '*', 't', t], rec,
+                   (lambda rep: (['XRANGE', k, rep, rep], ('found',), t)) if probe else None)
+
+    @classmethod
+    def prepare(cls, m, bc):
+        return {}
+
+    @classmethod
+    def read(cls, c, keys):
+        out = {}
+        for k in keys:
+            ents, last = [], '-'
+            while True:
+                part = c.cmd('XRANGE', k, last, '+', 'COUNT', 5000)
+                if isinstance(part, RErr):
+                    ents = part
+                    break
+                ents += [(e[0], e[1][1] if len(e[1]) == 2 and e[1][0] == 't' else repr(e[1])) for e in part]
+                if len(part) < 5000:
+                    break
+                last = '(' + part[-1][0]
+            out[k] = ents
+        return out
+
+    @classmethod
+    def check(cls, P, m, prep, snap):
+        for k in sorted(set(snap) | set(m.ids) | set(m.toks)):
+            got = snap.get(k)
+            if isinstance(got, RErr):
+                P.add('wrong', k, 'read error: %s' % got)
+                continue
+            added = m.ids.get(k, {})
+            if got is None:
+                if added:
+                    P.add('missing', k, 'stream absent, %d entries acknowledged' % len(added), len(added))
+                continue
+            rma, rmm = m.rm.get(k, [set(), set()])
+            maybe = m.toks.get(k, [set(), set()])[1]
+            ids = set()
+            cnt = collections.Counter()
+            for i, t in got:
+                ids.add(i)
+                cnt[t] += 1
+                if i in added:
+                    if added[i] != t:
+                        P.add('wrong', k, 'entry %s has %s; the XADD wrote %s' % (i, fmt(t, 30), added[i]))
+                    elif i in rma:
+                        P.add('unexpected', k, 'entry %s is present; an XDEL removed it' % i)
+                elif t not in maybe:
+                    P.add('unexpected', k, 'entry %s (%s) was never added' % (i, fmt(t, 30)))
+            dup = sum(v - 1 for v in cnt.values() if v > 1)
+            if dup:
+                P.add('duplicate', k, '%d tokens in more than one entry' % dup, dup)
+            miss = [i for i in added if i not in ids and i not in rma and i not in rmm]
+            if miss:
+                P.add('missing', k, '%d acknowledged entries absent, e.g. %s' % (len(miss), sorted(miss)[:3]), len(miss))
+
+
+class TAppend(BType):
+    name = 'append'
+    mix = (('APPEND', 100),)
+
+    def make(self, name, probe):
+        t = self.tok(probe)
+        k = '%s%s:p:%s' % (BENCH_PRE, self.name, t) if probe else self.key()
+
+        def rec(m, rep, mt):
+            m.tok(k, t, mt[4])
+            if mt[4] and not probe:
+                m.seq(k, mt[0], 'R', t)
+        return BOp(name, ['APPEND', k, t + ';'], rec,
+                   (lambda rep: (['GET', k], ('eq', t + ';'), t)) if probe else None)
+
+    @classmethod
+    def prepare(cls, m, bc):
+        return TList.prepare(m, bc)
+
+    @classmethod
+    def read(cls, c, keys):
+        return bulk_get(c, keys)
+
+    @classmethod
+    def check(cls, P, m, prep, snap):
+        for k in sorted(set(snap) | set(m.toks)):
+            s = snap.get(k)
+            acked, maybe = m.toks.get(k, [set(), set()])
+            if isinstance(s, RErr):
+                P.add('wrong', k, 'read error: %s' % s)
+                continue
+            if s is None:
+                if acked:
+                    P.add('missing', k, 'key absent, %d tokens acknowledged' % len(acked), len(acked))
+                continue
+            if s and not s.endswith(';'):
+                P.add('wrong', k, 'the value does not end with a full token: %s' % fmt(s[-30:], 40))
+            got = [x for x in s.split(';') if x]
+            cnt = collections.Counter(got)
+            dup = sum(v - 1 for v in cnt.values() if v > 1)
+            if dup:
+                P.add('duplicate', k, '%d tokens more than once' % dup, dup)
+            gs = set(cnt)
+            miss = acked - gs
+            if miss:
+                P.add('missing', k, '%d acknowledged tokens absent, e.g. %s' % (len(miss), sorted(miss)[:3]), len(miss))
+            extra = gs - acked - maybe
+            if extra:
+                P.add('unexpected', k, '%d tokens never written, e.g. %s' % (len(extra), sorted(extra)[:3]), len(extra))
+            order_check(P, k, {t: i for i, t in enumerate(got)}, prep['seqs'].get(k, []))
+
+    @classmethod
+    def size(cls, snap):
+        return sum(v.count(';') for v in snap.values() if isinstance(v, str))
+
+
+BENCH_TYPES = collections.OrderedDict((t.name, t) for t in (
+    TString, TCounter, TIncrex, THash, TList, TSet, TZset, TStream, TBitmap, TBitfield, THll, TGeo, TPathHash, TAppend))
+
+
+def bench_worker(bc, tname, node, client, port, n_ops, go, readyq, vqs, pipe):
+    """One client of one node: send n_ops writes of the mix, record the model and the latency, send the samples to
+    the visibility probers of the other nodes."""
+    st = {'ready': False}
+    try:
+        out = bench_worker_run(bc, tname, node, client, port, n_ops, go, readyq, vqs, st)
+    except Exception:
+        import traceback
+        out = {'fatal': traceback.format_exc()}
+        if not st['ready']:
+            readyq.put(1)
+    pipe.send(out)
+    pipe.close()
+
+
+def bench_worker_run(bc, tname, node, client, port, n_ops, go, readyq, vqs, st):
+    T = BENCH_TYPES[tname]
+    g = T(bc, node, client, bc['seed'] * 1000003 + bc['type_index'] * 7919 + node * 131 + client)
+    m = BModel()
+    lat = array.array('f')
+    errs = {}
+    calls = collections.Counter()
+    okc = errc = samples = aborted = 0
+    tmo = bc['cmd_timeout_ms'] / 1000.0
+    recon = 0
+    try:
+        conn = Conn(HOST, port, tmo)
+    except OSError:
+        conn = None
+    st['ready'] = True
+    readyq.put(1)
+    go.wait()
+    others = [q for i, q in enumerate(vqs) if i != node] if vqs else []
+    depth = bc['pipeline']
+    rate = bc['node_rate'] / float(bc['clients']) if bc['node_rate'] else 0
+    t_start = time.monotonic()
+    nxt = t_start
+    done = seq = 0
+
+    def err(msg):
+        e = errs.get(err_prefix(msg))
+        if e is None:
+            errs[err_prefix(msg)] = [1, msg[:200]]
+        else:
+            e[0] += 1
+    while done < n_ops:
+        if conn is None:
+            t = time.monotonic()
+            while conn is None and time.monotonic() - t < 30:
+                try:
+                    conn = Conn(HOST, port, tmo)
+                except OSError:
+                    time.sleep(0.1)
+            if conn is None:
+                aborted = n_ops - done
+                break
+            recon += 1
+        cid = (node, client, recon)
+        ops = [g.next() for _ in range(min(depth, n_ops - done))]
+        reps = []
+        failed = None
+        ts = time.monotonic()
+        try:
+            conn.send([o.cmd for o in ops])
+            for _ in ops:
+                reps.append(conn.read())
+        except (OSError, ConnectionError) as e:
+            failed = e
+        ta = time.monotonic()
+        for x, o in enumerate(ops):
+            seq += 1
+            calls[o.name] += 1
+            if x >= len(reps):
+                errc += 1
+                err('network: %s %s' % (type(failed).__name__, str(failed)[:80]))
+                o.rec(m, None, (cid, seq, ts, ta, False))
+                continue
+            rep = reps[x]
+            if isinstance(rep, RErr):
+                errc += 1
+                err('%s: %s' % (o.name, rep))
+                continue
+            okc += 1
+            lat.append((ta - ts) * 1000.0)
+            o.rec(m, rep, (cid, seq, ts, ta, True))
+            if o.rm and vqs:
+                tag = o.rm(rep)
+                if tag:
+                    for q in vqs:
+                        q.put(('rm', tag))
+            if o.probe and others:
+                pr = o.probe(rep)
+                samples += 1
+                for q in others:
+                    q.put(((g.w, samples), node, ta, pr[0], pr[1], pr[2]))
+        if failed is not None:
+            conn.close()
+            conn = None
+        done += len(ops)
+        if rate:
+            nxt += len(ops) / rate
+            d = nxt - time.monotonic()
+            if d > 0:
+                time.sleep(d)
+            else:
+                nxt = time.monotonic()
+    t_end = time.monotonic()
+    if conn:
+        conn.close()
+    for q in vqs or []:
+        q.close()
+        q.join_thread()
+    return {'ok': okc, 'err': errc, 'errs': errs, 'lat': lat, 'model': m, 'calls': dict(calls), 'samples': samples,
+            'aborted': aborted, 't_start': t_start, 't_end': t_end, 'node': node, 'client': client}
+
+
+def probe_seen(rep, want):
+    if isinstance(rep, RErr):
+        return False
+    if want[0] == 'eq':
+        return rep == want[1]
+    return rep is not None and rep != []
+
+
+def bench_prober(bc, node, port, q, pipe):
+    """Visibility prober of one node: poll each sample of the other nodes until it is visible on this node. A sample
+    is polled again after max(--vis-poll-ms, age / 20), at most 200 ms, so a long wait does not load the node. A sample
+    that is visible only after --vis-timeout (for example a reply that a stopped node gives late) is a timeout."""
+    base = bc['vis_poll_ms'] / 1000.0
+    tmo = bc['vis_timeout']
+    pend = {}
+    res = {}
+    removed = set()
+    perr = polls = 0
+    ended = False
+    conn = None
+    while True:
+        now = time.monotonic()
+        wait = max(0.0, min(p[3] for p in pend.values()) - now) if pend else 0.05
+        items = []
+        try:
+            items.append(q.get(timeout=wait) if wait > 0 else q.get_nowait())
+            while True:
+                items.append(q.get_nowait())
+        except queue.Empty:
+            pass
+        for it in items:
+            if it is None:
+                ended = True
+            elif it[0] == 'rm':
+                removed.add(it[1])
+                for sid in [s for s, p in pend.items() if p[4] == it[1]]:
+                    res[sid] = (pend.pop(sid)[5], 'removed', it[1])
+            elif it[5] in removed:
+                res[it[0]] = (it[1], 'removed', it[5])
+            else:
+                pend[it[0]] = [it[2], it[3], it[4], 0.0, it[5], it[1]]
+        if ended and not pend:
+            break
+        now = time.monotonic()
+        due = [s for s, p in pend.items() if p[3] <= now]
+        if not due:
+            continue
+        if conn is None:
+            try:
+                conn = Conn(HOST, port, 30.0)
+            except OSError:
+                perr += 1
+                time.sleep(max(base, 0.05))
+                continue
+        try:
+            reps = conn.pipe([pend[s][1] for s in due])
+        except (OSError, ConnectionError):
+            perr += 1
+            conn.close()
+            conn = None
+            continue
+        t = time.monotonic()
+        polls += len(due)
+        for s, rep in zip(due, reps):
+            p = pend[s]
+            if probe_seen(rep, p[2]):
+                res[s] = (p[5], t - p[0] if t - p[0] < tmo else None, p[4])
+                del pend[s]
+            elif t - p[0] >= tmo:
+                res[s] = (p[5], None, p[4])
+                del pend[s]
+            else:
+                p[3] = t + min(0.2, max(base, (t - p[0]) / 20.0))
+    if conn:
+        conn.close()
+    pipe.send({'res': res, 'errors': perr, 'polls': polls})
+    pipe.close()
+
+
+def scan_match(c, pat):
+    keys = set()
+    cur = '0'
+    while True:
+        r = c.cmd('SCAN', cur, 'MATCH', pat, 'COUNT', 1000)
+        cur = r[0]
+        keys.update(r[1])
+        if cur == '0':
+            return keys
+
+
+def bench_snapshots(cl, T):
+    """Read the keys of the type on all nodes at the same time. Return a list with one snapshot (or an error) for
+    each node."""
+    out = [None] * cl.a.nodes
+
+    def one(i):
+        try:
+            c = cl.conn(i, 300)
+            try:
+                out[i] = T.read(c, sorted(scan_match(c, '%s%s:*' % (BENCH_PRE, T.name))))
+            finally:
+                c.close()
+        except (OSError, ConnectionError) as e:
+            out[i] = RErr('%s %s' % (type(e).__name__, e))
+    ths = [threading.Thread(target=one, args=(i,)) for i in range(cl.a.nodes)]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    return out
+
+
+def bench_digests(conns, keys):
+    """Return, for each node, the list of (TYPE, DEBUG DIGEST-VALUE) of the keys, read at the same time on all
+    nodes."""
+    out = [None] * len(conns)
+
+    def one(i):
+        try:
+            r = []
+            for s in range(0, len(keys), 500):
+                cmds = []
+                for k in keys[s:s + 500]:
+                    cmds += [['TYPE', k], ['DEBUG', 'DIGEST-VALUE', k]]
+                r += conns[i].pipe(cmds)
+            out[i] = r
+        except (OSError, ConnectionError) as e:
+            out[i] = 'error %s' % e
+    ths = [threading.Thread(target=one, args=(i,)) for i in range(len(conns))]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    return out
+
+
+def bench_check(cl, T, m, prep):
+    """Read all keys of the type on all nodes and check them. Return the snapshots, the problems of each node, and
+    True if all nodes have the same data."""
+    snaps = bench_snapshots(cl, T)
+    probs = []
+    for s in snaps:
+        P = Probs()
+        if isinstance(s, RErr):
+            P.add('wrong', 'node', 'read failed: %s' % s)
+        else:
+            T.check(P, m, prep, s)
+        probs.append(P)
+    return snaps, probs, all(s == snaps[0] for s in snaps[1:])
+
+
+def bench_converge(cl, T, m, prep, keys, t_end, timeout):
+    """Find the time from the end of the load until all nodes have the complete state. A fast poll reads TYPE and
+    DEBUG DIGEST-VALUE of the written keys on all nodes. When all nodes give the same result, the full integrity check
+    reads and checks all keys. If it passes, and the digests did not change during the check, the state at the end of
+    that poll was complete: that time is the convergence time. Else the poll continues until the timeout. Return the
+    time (None if not converged), the result of the last check, and the numbers of polls and checks."""
+    conns = [cl.conn(i, 300) for i in range(cl.a.nodes)]
+    polls = rounds = 0
+    try:
+        while True:
+            t0 = time.monotonic()
+            dg = bench_digests(conns, keys)
+            t1 = time.monotonic()
+            polls += 1
+            same = all(isinstance(d, list) for d in dg) and all(d == dg[0] for d in dg[1:])
+            late = t1 - t_end >= timeout
+            if same or late:
+                snaps, probs, equal = bench_check(cl, T, m, prep)
+                rounds += 1
+                res = (snaps, probs, equal)
+                if same and equal and not any(P.n for P in probs) and bench_digests(conns, keys) == dg:
+                    return t1 - t_end, snaps, probs, equal, polls, rounds
+            if late:
+                return None, res[0], res[1], res[2], polls, rounds
+            time.sleep(min(0.5, max(0.005, t1 - t0)))
+    finally:
+        for c in conns:
+            c.close()
+
+
+def bench_digest(cl, T):
+    """Compare DEBUG DIGEST-VALUE and TYPE of each key of the type on all nodes. Retry a key that differs 3 times."""
+    conns = [cl.conn(i, 300) for i in range(cl.a.nodes)]
+    try:
+        keys = set()
+        for c in conns:
+            keys |= scan_match(c, '%s%s:*' % (BENCH_PRE, T.name))
+        diff = digest_pass(cl, conns, keys)
+        for _ in range(3):
+            if not diff:
+                break
+            time.sleep(1.0)
+            diff = digest_pass(cl, conns, diff.keys())
+    finally:
+        for c in conns:
+            c.close()
+    return len(keys), diff
+
+
+def server_cpu(cl):
+    """Return the CPU seconds (user + sys, main and other threads) of each node, or None for a node that does not
+    answer."""
+    out = []
+    for i in range(cl.a.nodes):
+        try:
+            c = cl.conn(i, 30)
+            d = parse_info(c.cmd('INFO', 'cpu'))
+            c.close()
+            out.append(float(d['used_cpu_user']) + float(d['used_cpu_sys']))
+        except (OSError, ConnectionError, KeyError, ValueError):
+            out.append(None)
+    return out
+
+
+def bench_type(a, cl, bc, T):
+    """Run the load of one type, then measure the convergence and check the integrity. Return the row of the table."""
+    ctx = mp.get_context('fork')
+    cpu0 = server_cpu(cl)
+    N, C = a.nodes, a.clients
+    row = {'type': T.name, 'mix': [list(x) for x in bc['mix'][T.name]], 'vis': T.vis}
+    vqs = [ctx.Queue() for _ in range(N)] if T.vis else None
+    pprocs, ppipes = [], []
+    for i in range(N if T.vis else 0):
+        rp, wp = ctx.Pipe(False)
+        p = ctx.Process(target=bench_prober, args=(bc, i, cl.ports[i], vqs[i], wp))
+        p.start()
+        pprocs.append(p)
+        ppipes.append(rp)
+    go = ctx.Event()
+    readyq = ctx.Queue()
+    wprocs, wpipes = [], []
+    for i in range(N):
+        for j in range(C):
+            n = a.ops // C + (1 if j < a.ops % C else 0)
+            rp, wp = ctx.Pipe(False)
+            p = ctx.Process(target=bench_worker, args=(bc, T.name, i, j, cl.ports[i], n, go, readyq, vqs, wp))
+            p.start()
+            wprocs.append(p)
+            wpipes.append(rp)
+    for _ in wprocs:
+        readyq.get(timeout=120)
+    go.set()
+    model = BModel()
+    results = []
+    fatal = []
+    pending = dict(zip(wpipes, wprocs))
+    while pending:
+        for rp in multiprocessing.connection.wait(list(pending), timeout=1.0):
+            try:
+                r = rp.recv()
+            except EOFError:
+                r = {'fatal': 'worker process ended without a result'}
+            del pending[rp]
+            if 'fatal' in r:
+                fatal.append(r['fatal'])
+                continue
+            model.merge(r.pop('model'))
+            results.append(r)
+        for rp, p in list(pending.items()):
+            if not p.is_alive() and not rp.poll():
+                fatal.append('worker process exited with code %s' % p.exitcode)
+                del pending[rp]
+    for p in wprocs:
+        p.join(10)
+    for q in vqs or []:
+        q.put(None)
+    t_end = max([r['t_end'] for r in results] or [time.monotonic()])
+    t_start = min([r['t_start'] for r in results] or [t_end])
+    prep = T.prepare(model, bc)
+    plog('bench %s: load done in %.1fs, waiting for convergence' % (T.name, t_end - t_start))
+    conv, snaps, probs, equal, polls_c, rounds = bench_converge(cl, T, model, prep, model.keys(), t_end,
+                                                                a.converge_timeout)
+    cpu1 = server_cpu(cl)
+    nkeys, ddiff = bench_digest(cl, T)
+    vres = {}
+    perr = polls = 0
+    for rp, p in zip(ppipes, pprocs):
+        if rp.poll(bc['vis_timeout'] + 120):
+            r = rp.recv()
+            perr += r['errors']
+            polls += r['polls']
+            for sid, v in r['res'].items():
+                vres.setdefault(sid, []).append(v[1])
+        p.join(10)
+    lat = sorted(x for r in results for x in r['lat'])
+    samples = sum(r['samples'] for r in results)
+    vis, tmo_n, removed, lost = [], 0, 0, 0
+    for sid, lst in vres.items():
+        if 'removed' in lst:
+            removed += 1
+        elif None in lst or len(lst) < N - 1:
+            tmo_n += 1
+        else:
+            vis.append(max(lst) * 1000.0)
+    lost = samples - len(vres) if T.vis else 0
+    tmo_n += lost
+    vis.sort()
+    errs = collections.defaultdict(lambda: [0, ''])
+    calls = collections.Counter()
+    for r in results:
+        calls.update(r['calls'])
+        for k, (n, ex) in r['errs'].items():
+            errs[k][0] += n
+            errs[k][1] = ex
+    pn = collections.Counter()
+    for P in probs:
+        pn.update(P.n)
+    integ = conv is not None and equal and not ddiff and not pn
+    row.update({
+        'ok': sum(r['ok'] for r in results), 'err': sum(r['err'] for r in results),
+        'aborted': sum(r['aborted'] for r in results), 'fatal': fatal,
+        'local_p50': pctl(lat, 0.5) if lat else None, 'local_p99': pctl(lat, 0.99) if lat else None,
+        'local_max': lat[-1] if lat else None,
+        'vis_p50': pctl(vis, 0.5) if vis else None, 'vis_p99': pctl(vis, 0.99) if vis else None,
+        'vis_max': vis[-1] if vis else None,
+        'samples': samples, 'visible': len(vis), 'timeouts': tmo_n if T.vis else None, 'removed_before_seen': removed,
+        'probe_errors': perr, 'probe_polls': polls,
+        'converge_ms': conv * 1000.0 if conv is not None else None, 'converge_polls': polls_c,
+        'check_rounds': rounds,
+        'integrity': 'PASS' if integ else 'FAIL', 'nodes_equal': equal, 'keys': nkeys,
+        'digest_diff': {k: v for k, v in list(ddiff.items())[:20]}, 'digest_diff_count': len(ddiff),
+        'problems': {cl.names[i]: {'counts': dict(P.n), 'examples': {k: v for k, v in P.ex.items()}}
+                     for i, P in enumerate(probs) if P.n},
+        'elements': {cl.names[i]: T.size(s) for i, s in enumerate(snaps) if not isinstance(s, RErr)},
+        'load_s': t_end - t_start, 'ops_per_s': sum(r['ok'] for r in results) / max(1e-9, t_end - t_start),
+        'calls': dict(calls), 'errors': [{'prefix': k, 'count': v[0], 'example': v[1]} for k, v in
+                                         sorted(errs.items(), key=lambda x: -x[1][0])],
+        'notes': dict(model.notes),
+        'server_cpu_s': {cl.names[i]: round(cpu1[i] - cpu0[i], 2) for i in range(N)
+                         if cpu0[i] is not None and cpu1[i] is not None},
+    })
+    why = []
+    if row['err']:
+        why.append('%d write errors' % row['err'])
+    if row['aborted'] or fatal:
+        why.append('%d writes not sent, %d worker failures' % (row['aborted'], len(fatal)))
+    if T.vis and tmo_n:
+        why.append('%d visibility timeouts' % tmo_n)
+    if conv is None:
+        why.append('no converged state in %ds' % a.converge_timeout)
+    if not integ:
+        why.append('integrity: %s%s%s' % (', '.join('%s %d' % kv for kv in sorted(pn.items())) or 'no model problem',
+                                          '' if equal else ', nodes differ',
+                                          ', %d keys with another digest' % len(ddiff) if ddiff else ''))
+    for opt, col, label in (('max_local_p99_ms', 'local_p99', 'local p99'), ('max_local_max_ms', 'local_max', 'local max'),
+                            ('max_vis_p99_ms', 'vis_p99', 'vis p99'),
+                            ('max_converge_ms', 'converge_ms', 'converge')):
+        lim = getattr(a, opt)
+        if lim and row[col] is not None and row[col] > lim:
+            why.append('%s %.1f ms > %.1f ms' % (label, row[col], lim))
+    row['status'] = 'FAIL' if why else 'PASS'
+    row['why'] = why
+    return row
+
+
+class Throttle(threading.Thread):
+    """Duty-cycle throttle of slow nodes: SIGCONT for run_ms, then SIGSTOP for stop_ms, until stop()."""
+
+    def __init__(self, cl, idx, run_ms, stop_ms):
+        super().__init__(daemon=True)
+        self.cl = cl
+        self.idx = idx
+        self.run_s = run_ms / 1000.0
+        self.stop_s = stop_ms / 1000.0
+        self.ev = threading.Event()
+        self.cycles = 0
+
+    def signal(self, sig):
+        for i in self.idx:
+            try:
+                os.kill(self.cl.pids[i], sig)
+            except OSError:
+                pass
+
+    def run(self):
+        while not self.ev.wait(self.run_s):
+            self.signal(signal.SIGSTOP)
+            time.sleep(self.stop_s)
+            self.signal(signal.SIGCONT)
+            self.cycles += 1
+        self.signal(signal.SIGCONT)
+
+    def stop(self):
+        self.ev.set()
+        self.join(10)
+        self.signal(signal.SIGCONT)
+
+
+def pin_node(pid, cpu):
+    """Pin all threads of a process to one CPU, as 'taskset -a -c -p'. New threads get the mask of their creator."""
+    tids = [int(t) for t in os.listdir('/proc/%d/task' % pid)]
+    for t in tids:
+        os.sched_setaffinity(t, {cpu})
+    return len(tids)
+
+
+def fms(v):
+    if v is None:
+        return 'n/a'
+    return '%.3f ms' % v if v < 1000 else '%.1f ms' % v
+
+
+def mix_text(mix):
+    tot = float(sum(w for _, w in mix)) or 1.0
+    return ', '.join('%s %g%%' % (o, round(100.0 * w / tot, 1)) for o, w in mix if w > 0)
+
+
+def render_bench(B):
+    c = B['config']
+    L = ['mmtorture bench  %s' % B['run_dir'],
+         'build: %s   src: %s' % (B.get('git_sha'), c['src']),
+         'mode=%s nodes=%d topology=%s ops/node=%d keys=%d fields=%d clients/node=%d pipeline=%d node-rate=%s '
+         'cmd-timeout=%d ms' % ('unique' if c['unique'] else 'shared elements', c['nodes'], c['topology'], c['ops'],
+                                c['keys'], c['fields'], c['clients'], c['pipeline'], c['node_rate'] or 'no limit',
+                                c['cmd_timeout_ms']),
+         'visibility: sample %g, poll %g ms, timeout %d s; converge timeout %d s; bounds: local p99 %s, local max %s, '
+         'vis p99 %s, converge %s' % (c['vis_sample'], c['vis_poll_ms'], c['vis_timeout'], c['converge_timeout'],
+                                      fms(c['max_local_p99_ms'] or None), fms(c['max_local_max_ms'] or None),
+                                      fms(c['max_vis_p99_ms'] or None),
+                          fms(c['max_converge_ms'] or None)),
+         'slow nodes: %s' % (B['slow'] or 'none'), '', 'Mix (writes from all nodes to shared keys)']
+    for r in B['rows']:
+        L.append('  %-9s %s' % (r['type'], mix_text(r['mix'])))
+    L.append('')
+    hdr = '%-10s %-7s %-7s %-4s %-10s %-10s %-11s %-11s %-11s %-9s %-11s %s' % (
+        'Type', 'Status', 'OK', 'Err', 'Local p50', 'Local p99', 'Local max', 'Vis p50', 'Vis p99', 'Timeouts',
+        'Converge', 'Integrity')
+    L.append(hdr)
+    for r in B['rows']:
+        if r.get('status') == 'SKIP':
+            L.append('%-10s %-7s %s' % (r['type'], 'SKIP', r['why'][0]))
+            continue
+        L.append('%-10s %-7s %-7d %-4d %-10s %-10s %-11s %-11s %-11s %-9s %-11s %s' % (
+            r['type'], r['status'], r['ok'], r['err'], fms(r['local_p50']), fms(r['local_p99']), fms(r['local_max']),
+            fms(r['vis_p50']) if r['vis'] else 'n/a', fms(r['vis_p99']) if r['vis'] else 'n/a',
+            r['timeouts'] if r['vis'] else '-', fms(r['converge_ms']) if r['converge_ms'] is not None else '-',
+            r['integrity']))
+    L.append('')
+    L.append('Details')
+    for r in B['rows']:
+        if r.get('status') == 'SKIP':
+            continue
+        L.append('  %-9s load %.2f s, %.0f writes/s; samples %d (visible %d, removed before seen %d), '
+                 'vis max %s, probe polls %d; %d digest polls, %d full checks; %d keys, elements %s; server CPU s '
+                 '%s' % (r['type'], r['load_s'], r['ops_per_s'], r['samples'], r['visible'],
+                         r['removed_before_seen'], fms(r['vis_max']) if r['vis'] else 'n/a', r['probe_polls'],
+                         r['converge_polls'], r['check_rounds'], r['keys'], r['elements'], r['server_cpu_s']))
+        if r.get('settle'):
+            s = r['settle']
+            L.append('            note: %s did not converge; before this load the nodes %s after a wait of %.1f s'
+                     % (s['after'], 'had the same data' if s['ok'] else 'did NOT have the same data', s['seconds']))
+        for w in r['why']:
+            L.append('            FAIL: %s' % w)
+        for e in r['errors'][:5]:
+            L.append('            error x%d %s' % (e['count'], fmt(e['example'], 120)))
+        for f in r['fatal'][:2]:
+            L.append('            worker failure: %s' % fmt(f.strip().splitlines()[-1], 160))
+        for nn, p in r['problems'].items():
+            for kind, exs in p['examples'].items():
+                for x in exs[:3]:
+                    L.append('            node %s %s: %s' % (nn, kind, fmt(x, 160)))
+        for k, v in list(r['digest_diff'].items())[:3]:
+            L.append('            digest differs: %s %s' % (k, v))
+        for k, v in r['notes'].items():
+            L.append('            note: %s x%d' % (k, v))
+    L.append('')
+    L.append('Dataset: %s' % B['final']['msg'])
+    L.append('Logs: %s' % B['logs_msg'])
+    L.append('RESULT: %s' % B['verdict'])
+    return '\n'.join(L) + '\n'
+
+
+def parse_mix(a, p):
+    mix = {n: list(T.mix_for(a.unique)) for n, T in BENCH_TYPES.items()}
+    for spec in a.mix or []:
+        t, _, body = spec.partition('=')
+        if t not in BENCH_TYPES:
+            p.error('--mix: unknown type %s' % t)
+        known = [o for o, _ in BENCH_TYPES[t].mix_for(a.unique)]
+        w = {}
+        for part in body.split(','):
+            o, _, x = part.partition(':')
+            o = o.strip().upper()
+            if o not in known:
+                p.error('--mix %s: unknown write %s (known: %s)' % (t, o, ', '.join(known)))
+            try:
+                w[o] = float(x)
+            except ValueError:
+                p.error('--mix %s: bad weight %r' % (t, x))
+            if w[o] < 0:
+                p.error('--mix %s: negative weight' % t)
+        if not sum(w.values()) > 0:
+            p.error('--mix %s: no write has a weight above 0' % t)
+        mix[t] = [(o, w.get(o, 0)) for o in known]
+    return mix
+
+
+def run_bench(a, cl, cfg, S, run_dir):
+    """Run the bench for each type, one after the other, on the same nodes. Write bench.txt and bench.json."""
+    c = cl.conn(0)
+    avail = {}
+    for t, T in BENCH_TYPES.items():
+        if T.need:
+            r = c.cmd('COMMAND', 'INFO', T.need)
+            avail[t] = isinstance(r, list) and bool(r) and r[0] is not None
+    c.close()
+    bc = {'nodes': a.nodes, 'clients': a.clients, 'keys': a.keys, 'fields': a.fields, 'pipeline': a.pipeline,
+          'node_rate': a.node_rate, 'cmd_timeout_ms': a.cmd_timeout_ms, 'vis_sample': a.vis_sample,
+          'vis_timeout': a.vis_timeout, 'vis_poll_ms': a.vis_poll_ms, 'seed': a.seed, 'mix': a.mix_table,
+          'unique': a.unique}
+    TBitfield.width = 8 if a.unique else 16
+    slow = []
+    thr = None
+    for nn in a.slow_nodes_list:
+        i = cl.names.index(nn)
+        if a.slow_cpu is not None:
+            n = pin_node(cl.pids[i], a.slow_cpu)
+            slow.append('%s pinned to CPU %d (%d threads)' % (nn, a.slow_cpu, n))
+    if a.slow_duty:
+        thr = Throttle(cl, [cl.names.index(nn) for nn in a.slow_nodes_list], *a.slow_duty)
+        slow.append('%s duty cycle: run %d ms, stop %d ms (SIGSTOP/SIGCONT)' % (','.join(a.slow_nodes_list),
+                                                                                *a.slow_duty))
+        thr.start()
+    B = {'run_dir': run_dir, 'git_sha': S.get('git_sha'), 'slow': '; '.join(slow), 'rows': []}
+    t_bench = time.time()
+    sstop = threading.Event()
+    sampler = Sampler(cl, os.path.join(run_dir, 'samples.jsonl'), sstop, 1.0,
+                      ('multimaster', 'replication', 'memory', 'cpu', 'stats'))
+    sampler.start()
+    B['config'] = dict(cfg, ops=a.ops, keys=a.keys, fields=a.fields, clients=a.clients, pipeline=a.pipeline,
+                       node_rate=a.node_rate, cmd_timeout_ms=a.cmd_timeout_ms, vis_sample=a.vis_sample,
+                       vis_poll_ms=a.vis_poll_ms, vis_timeout=a.vis_timeout, converge_timeout=a.converge_timeout,
+                       max_local_p99_ms=a.max_local_p99_ms, max_local_max_ms=a.max_local_max_ms,
+                       max_vis_p99_ms=a.max_vis_p99_ms, unique=a.unique,
+                       max_converge_ms=a.max_converge_ms, types=a.types_list, mix=a.mix_table,
+                       slow_nodes=a.slow_nodes_list, slow_cpu=a.slow_cpu, slow_duty=a.slow_duty)
+    try:
+        for ti, t in enumerate(a.types_list):
+            T = BENCH_TYPES[t]
+            if T.need and not avail.get(t):
+                B['rows'].append({'type': t, 'status': 'SKIP', 'mix': bc['mix'][t],
+                                  'why': ['the server has no %s command' % T.need]})
+                plog('bench %s: SKIP (no %s)' % (t, T.need))
+                continue
+            bc['type_index'] = ti
+            sampler.label = t
+            settle = None
+            prev = [r for r in B['rows'] if r.get('status') != 'SKIP']
+            if prev and prev[-1]['converge_ms'] is None:
+                plog('bench %s: the last type did not converge; wait until all nodes have the same data' % t)
+                t0 = time.time()
+                ok, _, _ = wait_converge(cl, a.converge_timeout)
+                settle = {'after': prev[-1]['type'], 'ok': ok, 'seconds': round(time.time() - t0, 1)}
+            plog('bench %s: start (%d writes on each of %d nodes, mix %s)' % (t, a.ops, a.nodes, mix_text(bc['mix'][t])))
+            r = bench_type(a, cl, bc, T)
+            r['settle'] = settle
+            B['rows'].append(r)
+            plog('bench %s: %s ok=%d err=%d local p50/p99 %s/%s vis p50/p99 %s/%s timeouts %s converge %s '
+                 'integrity %s%s' % (t, r['status'], r['ok'], r['err'], fms(r['local_p50']), fms(r['local_p99']),
+                                     fms(r['vis_p50']), fms(r['vis_p99']), r['timeouts'],
+                                     fms(r['converge_ms']) if r['converge_ms'] is not None else '-', r['integrity'],
+                                     ' (%s)' % '; '.join(r['why']) if r['why'] else ''))
+    finally:
+        sstop.set()
+        sampler.join(30)
+        if thr:
+            thr.stop()
+            B['throttle_cycles'] = thr.cycles
+    ok, first, last = wait_converge(cl, 60)
+    B['final'] = {'ok': ok, 'last': last,
+                  'msg': ('DEBUG DIGEST and mm_digest equal on all nodes (3 polls in a row)' if ok else
+                          'DEBUG DIGEST or mm_digest NOT equal on all nodes after 60 s: %s' % last)}
+    t_done = time.time()
+    thr_win = [{'node': nn, 'kind': 'sleep', 't': t_bench, 'end': t_done} for nn in a.slow_nodes_list if a.slow_duty]
+    logs = check_logs(cl, thr_win, t_bench)
+    bad = {nn: {p: n for p, n in v['counts'].items() if n} for nn, v in logs.items() if 'counts' in v}
+    bad = {k: v for k, v in bad.items() if v}
+    early = {nn: v['watchdog_before'] for nn, v in logs.items() if v.get('watchdog_before')}
+    stops = {nn: v['watchdog_explained_by_fault'] for nn, v in logs.items() if v.get('watchdog_explained_by_fault')}
+    B['logs'] = logs
+    B['logs_msg'] = ('clean' if not bad else 'suspect lines: %s' % bad) + (
+        '; WATCHDOG before the load (setup, not counted): %s' % early if early else '') + (
+        '; WATCHDOG of a throttled node (SIGSTOP, not counted): %s' % stops if stops else '')
+    fail = [r['type'] for r in B['rows'] if r['status'] == 'FAIL']
+    if not ok:
+        fail.append('dataset digest')
+    if bad:
+        fail.append('logs')
+    B['verdict'] = 'FAIL (%s)' % ', '.join(fail) if fail else 'PASS'
+    txt = render_bench(B)
+    with open(os.path.join(run_dir, 'bench.txt'), 'w') as f:
+        f.write(txt)
+    with open(os.path.join(run_dir, 'bench.json'), 'w') as f:
+        json.dump(B, f, indent=1, default=str)
+    print(txt)
+    plog('bench verdict %s (%s)' % (B['verdict'], os.path.basename(run_dir)))
+    return 1 if fail else 0
+
 def parse_args(argv):
     p = argparse.ArgumentParser(description='Valkey multi-master torture harness')
     which = shutil.which('valkey-server')
@@ -2292,6 +4051,31 @@ def parse_args(argv):
     p.add_argument('--keep', action='store_true', help='leave the nodes running at the end')
     p.add_argument('--server-args', default='', help='extra valkey-server arguments')
     p.add_argument('--out', default=os.path.join(HERE, 'runs'))
+    b = p.add_argument_group('bench mode (--bench): a per-type table of latency, visibility, convergence, integrity')
+    b.add_argument('--bench', action='store_true', help='run the per-type bench in place of the torture load')
+    b.add_argument('--types', default='all', help='comma list of types, or all: %s' % ','.join(BENCH_TYPES))
+    b.add_argument('--ops', type=int, default=20000, help='writes of each node for each type')
+    b.add_argument('--keys', type=int, default=8, help='shared keys of each type')
+    b.add_argument('--fields', type=int, default=64, help='fields, members, bits or slots of each key')
+    b.add_argument('--unique', action='store_true',
+                   help='each write adds a new field, member, offset or token (with --keys 1: one hot key that grows)')
+    b.add_argument('--clients', type=int, default=4, help='connections (processes) for each node')
+    b.add_argument('--pipeline', type=int, default=1, help='writes in each pipeline of a connection')
+    b.add_argument('--node-rate', type=float, default=0, help='maximum writes per second of each node, 0 = no limit')
+    b.add_argument('--cmd-timeout-ms', type=int, default=5000, help='reply timeout of a write')
+    b.add_argument('--vis-sample', type=float, default=0.01, help='part of the writes that the visibility probe follows')
+    b.add_argument('--vis-timeout', type=int, default=60, help='seconds until a sampled write that is not visible is a timeout')
+    b.add_argument('--vis-poll-ms', type=float, default=1.0, help='shortest poll interval of the visibility probe')
+    b.add_argument('--max-local-p99-ms', type=float, default=0, help='FAIL a type above this local p99, 0 = no bound')
+    b.add_argument('--max-local-max-ms', type=float, default=0, help='FAIL a type above this local max, 0 = no bound')
+    b.add_argument('--max-vis-p99-ms', type=float, default=0, help='FAIL a type above this visibility p99, 0 = no bound')
+    b.add_argument('--max-converge-ms', type=float, default=0, help='FAIL a type above this convergence time, 0 = no bound')
+    b.add_argument('--mix', action='append', metavar='TYPE=WRITE:W,...',
+                   help='replace the write mix of a type, e.g. hash=HSET:50,HDEL:50 (repeat for more types)')
+    b.add_argument('--slow-nodes', default='', help='comma list of node names (a, b, ...) that are slow')
+    b.add_argument('--slow-cpu', type=int, default=None, help='pin the slow nodes to this CPU')
+    b.add_argument('--slow-duty', default='', metavar='RUN_MS:STOP_MS',
+                   help='stop the slow nodes for STOP_MS after each RUN_MS (SIGSTOP/SIGCONT)')
     a = p.parse_args(argv)
     if not a.src or not os.path.exists(os.path.join(a.src, 'valkey-server')):
         p.error('no valkey-server: give --src DIR or set VALKEY_SRC')
@@ -2302,10 +4086,47 @@ def parse_args(argv):
     bad = set(a.fault_kinds.split(',')) - {'kill', 'link', 'sleep', 'bgsave', 'fullsync'}
     if bad:
         p.error('unknown fault kinds: %s' % ','.join(sorted(bad)))
+    if a.bench:
+        parse_bench_args(a, p)
     if 'FLUSHALL' in a.only.upper().split(',') and a.model_ratio != 0:
         print('--only FLUSHALL: --model-ratio is set to 0', file=sys.stderr)
         a.model_ratio = 0.0
     return a
+
+
+def parse_bench_args(a, p):
+    """Check the bench options and set types_list, mix_table, slow_nodes_list and slow_duty."""
+    a.types_list = list(BENCH_TYPES) if a.types == 'all' else [t.strip() for t in a.types.split(',') if t.strip()]
+    bad = [t for t in a.types_list if t not in BENCH_TYPES]
+    if bad or not a.types_list:
+        p.error('--types: unknown %s (known: %s)' % (','.join(bad) or 'empty list', ','.join(BENCH_TYPES)))
+    if len(set(a.types_list)) != len(a.types_list):
+        p.error('--types: a type is in the list more than once')
+    for opt in ('ops', 'keys', 'fields', 'clients', 'pipeline', 'cmd_timeout_ms', 'vis_timeout'):
+        if getattr(a, opt) < 1:
+            p.error('--%s must be 1 or more' % opt.replace('_', '-'))
+    if not 0 <= a.vis_sample <= 1:
+        p.error('--vis-sample must be in 0..1')
+    if a.vis_poll_ms <= 0 or a.node_rate < 0:
+        p.error('--vis-poll-ms must be above 0 and --node-rate 0 or more')
+    a.mix_table = parse_mix(a, p)
+    nodes = a.nodes or (2 if a.topology == 'pair' else 3)
+    names = [chr(ord('a') + i) for i in range(nodes)]
+    a.slow_nodes_list = [x.strip() for x in a.slow_nodes.split(',') if x.strip()]
+    bad = [x for x in a.slow_nodes_list if x not in names]
+    if bad:
+        p.error('--slow-nodes: unknown node %s (nodes: %s)' % (','.join(bad), ','.join(names)))
+    if a.slow_duty and not re.match(r'^\d+:\d+$', a.slow_duty):
+        p.error('--slow-duty must be RUN_MS:STOP_MS')
+    a.slow_duty = tuple(int(x) for x in a.slow_duty.split(':')) if a.slow_duty else None
+    if a.slow_duty and (a.slow_duty[0] < 1 or a.slow_duty[1] < 1):
+        p.error('--slow-duty: both times must be 1 ms or more')
+    if a.slow_cpu is not None and a.slow_cpu not in os.sched_getaffinity(0):
+        p.error('--slow-cpu %d is not an available CPU' % a.slow_cpu)
+    if (a.slow_cpu is not None or a.slow_duty) and not a.slow_nodes_list:
+        p.error('--slow-cpu and --slow-duty need --slow-nodes')
+    if a.slow_nodes_list and a.slow_cpu is None and not a.slow_duty:
+        p.error('--slow-nodes needs --slow-cpu or --slow-duty')
 
 
 def setup_error(msg):
@@ -2330,7 +4151,7 @@ def main(argv=None):
     global FAULTS_ON
     FAULTS_ON = a.faults
     stamp = time.strftime('%Y%m%d-%H%M%S')
-    run_dir = os.path.join(os.path.abspath(a.out), '%s-%s' % (stamp, a.topology))
+    run_dir = os.path.join(os.path.abspath(a.out), '%s-%s%s' % (stamp, a.topology, '-bench' if a.bench else ''))
     os.makedirs(os.path.join(run_dir, 'nodes'), exist_ok=True)
     cl = Cluster(a, run_dir)
     for i in range(a.nodes):
@@ -2373,6 +4194,8 @@ def main(argv=None):
                 json.dump(S, f, indent=1, default=str)
             return 2
         plog('nodes up and mm ready (ports %s)' % cl.ports)
+        if a.bench:
+            return run_bench(a, cl, cfg, S, run_dir)
         S['functions_replicated_at_start'] = load_functions(cl, cfg)
         if a.prefill_mb:
             prefill(cl, a)

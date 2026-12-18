@@ -33,6 +33,9 @@ python3 mmtorture.py --topology mesh --duration 90 --faults --rate 400
 python3 mmtorture.py --topology chain --nodes 4 --duration 60
 ```
 
+To measure the latency, the visibility, the convergence and the integrity of each data type, use `--bench`. See
+[Bench mode](#bench-mode).
+
 Exit codes:
 
 | Code | Meaning |
@@ -252,6 +255,207 @@ only warns.
 
 Without `--rate`, a long run with faults can make a dataset of several GB. Then the full syncs after each `kill` take a
 long time. Use `--rate` to keep the dataset small.
+
+## Bench mode
+
+With `--bench`, the harness does not send the torture load. It measures each data type, one type after the other, and
+writes one table:
+
+```
+python3 mmtorture.py --bench --base-port 7801
+python3 mmtorture.py --bench --types hash,zset --ops 90000 --keys 16 --fields 256
+python3 mmtorture.py --bench --slow-nodes c --slow-cpu 3 --slow-duty 20:80
+python3 mmtorture.py --bench --unique --keys 1 --types hash,zset,bitmap,bitfield --ops 20000 --max-local-max-ms 1000 --max-converge-ms 1000
+```
+
+```
+Type       Status  OK      Err  Local p50  Local p99  Local max   Vis p50     Vis p99     Timeouts  Converge    Integrity
+string     PASS    90000   0    0.100 ms   0.218 ms   1.162 ms    0.258 ms    0.632 ms    0         13.198 ms   PASS
+counter    PASS    90000   0    0.100 ms   0.218 ms   0.870 ms    n/a         n/a         -         1.868 ms    PASS
+```
+
+For each type, all nodes write to the same keys at the same time. This is the conflict case of multi-master. The
+nodes start empty. The keys are `bench:<type>:<n>`. The types run one after the other on the same nodes. If a type
+does not converge, the next type first waits until `DEBUG DIGEST` and `mm_digest` are equal on all nodes, at most
+`--converge-timeout` seconds. `bench.txt` shows this wait.
+
+### Columns
+
+| Column | Meaning |
+|---|---|
+| `OK` | Writes with a reply that is not an error, on all nodes (ops x nodes) |
+| `Err` | Writes with an error reply or a network error in the load, for example a timeout of `--cmd-timeout-ms` |
+| `Local p50`, `Local p99`, `Local max` | Round trip time of a write from the client to the node that it writes to. `Local max` is the slowest write. |
+| `Vis p50`, `Vis p99` | Time from the reply of a sampled write until the write is visible on all other nodes |
+| `Timeouts` | Sampled writes that were not visible on all other nodes before `--vis-timeout` |
+| `Converge` | Time from the end of the load until all nodes have the complete state. `-`: not before `--converge-timeout` |
+| `Integrity` | The check of the final state of each node against the acknowledged writes, and the compare of the nodes |
+
+`n/a` in the `Vis` columns: one write of this type cannot be found exactly on a node (counters, HyperLogLog). Then
+`Timeouts` is `-`.
+
+A type is `FAIL` for each of these:
+
+- a write has an error
+- a sampled write is not visible in time
+- the integrity check fails
+- a value is above a bound (`--max-local-p99-ms`, `--max-local-max-ms`, `--max-vis-p99-ms`, `--max-converge-ms`)
+
+The run is `FAIL` if a type is `FAIL`. It is also `FAIL` if `DEBUG DIGEST` or `mm_digest` is not equal on all nodes at
+the end, or if a node log has a suspect line (see [Checks](#checks)). A `WATCHDOG` line from before the first type (the start and the links of the nodes) does not
+fail the run, but `bench.txt` shows it. A type that the server does not have (`INCREX`, path hashes) is `SKIP`.
+
+The run writes these files to `runs/<YYYYmmdd-HHMMSS>-<topology>-bench/`:
+
+| File | Contents |
+|---|---|
+| `bench.txt` | The table, the mix, and the details of each type. The details are the load time, the writes per second, the probe counts and the CPU seconds of each node. They also show the errors and examples of each integrity problem. |
+| `bench.json` | The same data, for scripts |
+| `samples.jsonl` | `INFO multimaster`, `replication`, `memory`, `cpu` and `stats` of each node every second, with the type of the load in `label` |
+| `config.json` | The options of the run and the server version |
+| `nodes/<name>/log` | The log of each node |
+
+### Types and write mix
+
+| Type | Default mix | Visibility probe |
+|---|---|---|
+| `string` | `SET` 80, `MSET` 10, `DEL` 10 | `SET` of a new key `bench:string:p:<token>`, then `GET` |
+| `counter` | `INCR` 40, `INCRBY` 30, `DECR` 10, `DECRBY` 20 | n/a |
+| `increx` | `INCREX.BYINT` 70, `INCREX` 30 | n/a |
+| `hash` | `HSET` 55, `HINCRBY` 25, `HDEL` 20 | `HSET` of a new field, then `HGET` |
+| `list` | `RPUSH` 35, `LPUSH` 25, `LPOP` 20, `RPOP` 20 | the sampled push, then `LPOS` |
+| `set` | `SADD` 70, `SREM` 30 | `SADD` of a new member, then `SISMEMBER` |
+| `zset` | `ZADD` 55, `ZINCRBY` 25, `ZREM` 20 | `ZADD` of a new member, then `ZSCORE` |
+| `stream` | `XADD` 90, `XDEL` 10 | the sampled `XADD`, then `XRANGE` of its ID |
+| `bitmap` | `SETBIT.1` 80, `SETBIT.0` 20 | `SETBIT` of a new offset to 1, then `GETBIT` |
+| `bitfield` | `BITFIELD.INCRBY` 65, `BITFIELD.SET` 35 (`u16`) | `BITFIELD SET` of a new slot, then `BITFIELD_RO GET` |
+| `hll` | `PFADD` 100 | n/a |
+| `geo` | `GEOADD` 80, `ZREM` 20 | `GEOADD` of a new member, then `ZSCORE` |
+| `pathhash` | `PHSET` 75, `PHDEL` 25 | `PHSET` of a new field in the path `/probe`, then `PHGET` |
+| `append` | `APPEND` 100 | `APPEND` to a new key `bench:append:p:<token>`, then `GET` |
+
+`SETBIT.1` and `SETBIT.0` set a bit to 1 or 0. `INCREX` has no option (an increment of 1). `INCREX.BYINT` has
+`BYINT`. Each write that adds a value has a token that is unique in the run.
+
+To change the mix of a type, use `--mix TYPE=WRITE:WEIGHT,...`. The writes that you do not give get the weight 0.
+Example: `--mix hash=HSET:50,HDEL:50 --mix list=RPUSH:1`.
+
+The elements of a key are from `--fields`: `f<n>` (hash), `m<n>` (set, sorted set, geo), offsets `0` to `F-1`
+(bitmap), and `u16` slots `#0` to `#F-1` (bitfield). The counters of a hash (`n<n>`) and of a sorted set (`c<n>`) are
+`F/4` other elements. The reason: a client cannot know the order of an increment and a write of the full element on
+one element. A HyperLogLog gets unique tokens and elements from a pool of `16 x F` elements. A path hash spreads the
+`F` fields over 8 paths.
+
+### Unique mode
+
+With `--unique`, each write adds a new element that no other write changes. Thus a key grows by one element for each
+write. With `--keys 1`, all nodes write to one hot key. An external tool found the slow visibility of hashes and
+sorted sets with this load. It has 4 clients for each node and one write at a time on each client. It has one shared
+key for each type and a new field for each write.
+
+| Type | Mix with `--unique` | New element of a write |
+|---|---|---|
+| `string` | `SET` 100 | a new key |
+| `hash` | `HSET` 25, `HSETNX` 25, `HINCRBY` 25, `HINCRBYFLOAT` 25 | a new field |
+| `list` | `RPUSH` 60, `LPUSH` 40 | a new token |
+| `set` | `SADD` 100 | a new member |
+| `zset` | `ZADD` 50, `ZINCRBY` 50 | a new member |
+| `stream` | `XADD` 100 | a new entry |
+| `bitmap` | `SETBIT.1` 100 | a new offset |
+| `bitfield` | `BITFIELD.SET` 50, `BITFIELD.INCRBY` 50 (`u8`) | a new `u8` slot |
+| `hll` | `PFADD` 100 | new tokens |
+| `geo` | `GEOADD` 100 | a new member |
+| `pathhash` | `PHSET` 100 | a new field in one of 8 paths |
+| `append` | `APPEND` 100 | a new token |
+
+`counter` and `increx` have one value for each key, so they use the default mix. `--fields` has no effect in this
+mode. `--mix` can change the mix with the writes of the table. A probe reads the element of its own write. The
+integrity check is the same as in the default mode, thus each node must show the element of each acknowledged write.
+
+### Visibility probe
+
+A part of the writes (`--vis-sample`, default 0.01) is a probe. A probe writes a new element (or key) that no other
+write changes. After the reply, a separate prober process of each other node reads this element until it is there.
+The prober sends all its reads in one pipeline. It reads a probe again after `--vis-poll-ms` (default 1 ms) or after
+1/20 of the age of the probe. The longer time applies, but not more than 200 ms. Thus a slow node does not get a
+large read load. The visibility time is
+the time of the first reply that shows the element, on the node that shows it last. A probe that a node shows only
+after `--vis-timeout` is a timeout, also if the reply comes late because the throttle stopped the node.
+
+A `LPOP` or `RPOP` can remove a probe token before all nodes show it. The probe then does not count. `bench.txt`
+shows this number as "removed before seen".
+
+### Integrity check
+
+After the load, the harness reads all keys of the type on all nodes (`SCAN MATCH bench:<type>:*`) and compares
+each node with the acknowledged writes:
+
+| Rule | Types | Check |
+|---|---|---|
+| Last write wins for each element | `SET` and `DEL` of a string, hash fields, members of a set, a sorted set or geo, bits, `BITFIELD SET` slots, path hash fields | The value must be the value of one of the last writes. A write is not a last write if the same node has a newer acknowledged write to the same element. A newer write is a later write on the same connection. It is also a write that the node got after its reply to the first write. Geo positions compare as the 52-bit geohash score. |
+| Sum | `INCR` family, `INCREX`, `HINCRBY`, `ZINCRBY`, `BITFIELD INCRBY` (modulo 65536) | The value must be the sum of the acknowledged increments |
+| Each token one time | list, stream, `APPEND` | All acknowledged tokens are there one time, except tokens that an acknowledged pop or `XDEL` removed. A popped token or a removed entry is not there. No unknown token. A stream entry has the fields of its `XADD`. |
+| Order | list, `APPEND` | The tokens of one connection keep their order: tail pushes and appends in the order of the writes, head pushes in the reverse order |
+| Registers | `hll` | The harness computes the 16384 registers of the acknowledged elements (MurmurHash64A, as the server) and reads the registers from the dense or sparse value. Each register must be equal. |
+
+A key or element that no write made is an unexpected entry. A write with a lost reply (a timeout or a closed
+connection) is a "maybe" write. The check accepts the state with it and the state without it. A pop with a lost reply allows one
+missing token.
+
+The check also requires that all nodes have the same data (the same read result), and the same `TYPE` and
+`DEBUG DIGEST-VALUE` for each key of the type.
+
+After the load, the harness reads `TYPE` and `DEBUG DIGEST-VALUE` of the written keys on all nodes again and again.
+When all nodes give the same result, it runs the full check. The check must pass, and the digests must not change
+during the check. Then `Converge` is the time from the end of the load until the end of that digest read. Else the reads continue
+until `--converge-timeout` ends. The smallest value is the time of one digest read of all keys, a few milliseconds.
+
+### Slow nodes
+
+To act like a small board (for example a Raspberry Pi Zero, one slow core), give the slow nodes with `--slow-nodes`
+and one or both of:
+
+- `--slow-cpu N`: pin all threads of the node to CPU `N` (as `taskset -a -c -p`). Other processes can also use this
+  CPU.
+- `--slow-duty RUN_MS:STOP_MS`: the node runs for `RUN_MS`, then it stops (`SIGSTOP`) for `STOP_MS`, then it
+  continues (`SIGCONT`). `20:80` gives the node about 20% of the time. A stop longer than the timeouts of the links
+  (`repl-timeout`) disconnects the node.
+
+The throttle stays on during the load and the checks of all types. A stop also stops the event loop, so the node
+can log `WATCHDOG` lines. These lines do not fail the run, but `bench.txt` shows their number.
+
+### Bench options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--bench` | off | Run the bench mode |
+| `--types LIST` | all | The types to run, in this order |
+| `--ops N` | 20000 | Writes of each node for each type |
+| `--keys N` | 8 | Shared keys of each type |
+| `--fields N` | 64 | Fields, members, bits or slots of each key |
+| `--unique` | off | Each write adds a new element (see [Unique mode](#unique-mode)) |
+| `--clients C` | 4 | Connections of each node. Each connection is a separate process. |
+| `--pipeline P` | 1 | Writes in each pipeline. With more than 1, the local latency is the time of the pipeline. |
+| `--node-rate R` | 0 | Maximum writes per second of each node. 0 is no limit. |
+| `--cmd-timeout-ms MS` | 5000 | Reply timeout of a write |
+| `--vis-sample F` | 0.01 | Part of the writes that are probes |
+| `--vis-timeout S` | 60 | Seconds until a probe that is not visible is a timeout |
+| `--vis-poll-ms MS` | 1 | Shortest poll interval of a probe |
+| `--converge-timeout S` | 120 | Seconds to wait for a check that passes |
+| `--max-local-p99-ms MS` | 0 | Bound of the local p99. 0 is no bound. |
+| `--max-local-max-ms MS` | 0 | Bound of the local max. 0 is no bound. |
+| `--max-vis-p99-ms MS` | 0 | Bound of the visibility p99. 0 is no bound. |
+| `--max-converge-ms MS` | 0 | Bound of the convergence time. 0 is no bound. |
+| `--mix TYPE=WRITE:W,...` | see above | The write mix of a type. Repeat it for more types. |
+| `--slow-nodes LIST` | none | Names of the slow nodes (`a`, `b`, ...) |
+| `--slow-cpu N` | none | Pin the slow nodes to CPU `N` |
+| `--slow-duty RUN_MS:STOP_MS` | none | Duty cycle of the slow nodes |
+
+`--nodes`, `--topology`, `--base-port`, `--seed`, `--server-args`, `--out`, `--keep` and `--src` apply as in the torture
+mode.
+
+The clients and the probers use CPU on the same host as the nodes. The latency includes the scheduling delay of the
+host.
 
 ## Limits
 
