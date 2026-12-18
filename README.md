@@ -41,8 +41,9 @@ Exit codes:
 | Code | Meaning |
 |---|---|
 | 0 | PASS |
-| 1 | FAIL: a check found a problem |
+| 1 | FAIL: a check found a problem, or a node was not ready. See [Nodes that are not ready](#nodes-that-are-not-ready). |
 | 2 | ERROR: the nodes did not start or did not link |
+| 3 | FAIL: the harness had an internal error (a bug of mmtorture). See `harness-error.txt`. |
 
 The harness stops the nodes at the end. Use `--keep` to leave them running.
 
@@ -55,6 +56,7 @@ Each run writes to `runs/<YYYYmmdd-HHMMSS>-<topology>/`:
 | `samples.jsonl` | `INFO multimaster`, `INFO replication` and `INFO memory` of each node, every 5 seconds |
 | `config.json` | The options of the run and the server version |
 | `nodes/<name>/log` | The log of each node |
+| `harness-error.txt` | Only after an internal error of the harness: the traceback |
 
 To also append the progress lines to a file, set `MMTORTURE_LOG=/path/to/file`.
 
@@ -83,7 +85,8 @@ To also append the progress lines to a file, set `MMTORTURE_LOG=/path/to/file`.
 | `--chaos-ttl S` | 20 | Maximum TTL of a chaos key |
 | `--slow-ms MS` | 500 | A probe that takes longer than this fails the run |
 | `--hll-tol F` | 0.02 | Allowed error of `PFCOUNT` on model HyperLogLog keys |
-| `--converge-timeout S` | 120 | Seconds to wait for equal digests after the load |
+| `--converge-timeout S` | 120 | Seconds to wait for equal digests after the load. The time while a node is not ready does not count. |
+| `--node-wait S` | 300 | Seconds that a check waits for a node that is not ready. Then the run fails. See [Nodes that are not ready](#nodes-that-are-not-ready). |
 | `--faults` | off | Cause faults during the load |
 | `--fault-interval S` | 15 | Seconds between two faults |
 | `--fault-kinds LIST` | `kill,link,sleep,bgsave` | The faults to use. `fullsync` is also available. |
@@ -233,6 +236,37 @@ as a fault error. A node that restarts has no data and no functions until its fu
 
 The key diff runs before the model check, because the `PFCOUNT` of the model check writes the HyperLogLog cache.
 
+`summary.txt` also has the check `nodes`. It fails if a node was not ready for a check. See the next section.
+
+### Nodes that are not ready
+
+A node can be not ready for a check. For example, it loads a large RDB file after a full sync or a restart, or a
+script or `DEBUG SLEEP` stops it. A node is not ready when it:
+
+- answers `LOADING`, `BUSY`, `MASTERDOWN` or `TRYAGAIN`
+- gives no reply
+- refuses the connection or closes it
+
+Each read of a check starts with a `PING`. The reason: a node that loads its data answers `INFO`, `SELECT` and
+`DEBUG DIGEST` with the loaded part of the data, but it answers `PING` with `LOADING`. The checks only read, so the
+harness can send a read again.
+
+When a node is not ready, the harness waits and sends the read again every second. It writes a progress line when
+the wait starts, every 15 seconds during the wait, and when the node answers again. The wait for a node starts at its
+first failure. It ends when the node answers, or after `--node-wait` seconds (default 300). The convergence timeout
+does not count the time while a node is not ready.
+
+After `--node-wait` seconds, the node is lost:
+
+- The run is `FAIL`. The check `nodes` gives the node, the reason (for example the `LOADING` reply) and the check
+  that waited.
+- Each later read of that node fails at once. A check that needs the node is `FAIL` with `not done` and the reason.
+  The model check checks the other nodes.
+- The harness writes `summary.txt` and `summary.json` as usual.
+
+A reply that is an error, but not one of the replies above (for example `WRONGTYPE` on a model key), fails the
+check of that key. The check continues with the next key.
+
 ## Faults
 
 With `--faults`, the harness causes one fault every `--fault-interval` seconds during the load:
@@ -304,6 +338,15 @@ A type is `FAIL` for each of these:
 The run is `FAIL` if a type is `FAIL`. It is also `FAIL` if `DEBUG DIGEST` or `mm_digest` is not equal on all nodes at
 the end, or if a node log has a suspect line (see [Checks](#checks)). A `WATCHDOG` line from before the first type (the start and the links of the nodes) does not
 fail the run, but `bench.txt` shows it. A type that the server does not have (`INCREX`, path hashes) is `SKIP`.
+
+The checks of the bench wait for a node that is not ready, as in the torture mode. See
+[Nodes that are not ready](#nodes-that-are-not-ready). The `Converge` time includes the wait for the node, but the
+convergence timeout does not count it. If a node is lost:
+
+- The type is `FAIL`.
+- The next types do not run. Their status is `FAIL` with `not run`.
+- The line `Nodes:` of `bench.txt` gives the node and the reason.
+- The harness writes `bench.txt` and `bench.json` as usual.
 
 The run writes these files to `runs/<YYYYmmdd-HHMMSS>-<topology>-bench/`:
 
@@ -442,6 +485,7 @@ can log `WATCHDOG` lines. These lines do not fail the run, but `bench.txt` shows
 | `--vis-timeout S` | 60 | Seconds until a probe that is not visible is a timeout |
 | `--vis-poll-ms MS` | 1 | Shortest poll interval of a probe |
 | `--converge-timeout S` | 120 | Seconds to wait for a check that passes |
+| `--node-wait S` | 300 | Seconds that a check waits for a node that is not ready |
 | `--max-local-p99-ms MS` | 0 | Bound of the local p99. 0 is no bound. |
 | `--max-local-max-ms MS` | 0 | Bound of the local max. 0 is no bound. |
 | `--max-vis-p99-ms MS` | 0 | Bound of the visibility p99. 0 is no bound. |

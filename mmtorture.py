@@ -15,17 +15,21 @@ import queue
 import random
 import shutil
 import re
+import select
 import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT_MIN, PORT_MAX = 7801, 7899
 HOST = '127.0.0.1'
 FAULTS_ON = False
+WAIT_STEP = 5.0
+NOT_READY = ('LOADING', 'BUSY', 'MASTERDOWN', 'TRYAGAIN')
 
 
 class RErr(str):
@@ -35,12 +39,13 @@ class RErr(str):
 class Conn:
     """Minimal RESP2 client with pipelining."""
 
-    def __init__(self, host, port, timeout=30.0):
+    def __init__(self, host, port, timeout=30.0, on_wait=None):
         self.s = socket.create_connection((host, port), timeout=5)
         self.s.settimeout(timeout)
         self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buf = bytearray()
         self.p = 0
+        self.on_wait = on_wait
 
     def close(self):
         try:
@@ -62,6 +67,12 @@ class Conn:
         self.s.sendall(self.enc(cmds))
 
     def _fill(self):
+        """Read more bytes. With on_wait, wait in steps of WAIT_STEP seconds and call on_wait(seconds waited) after
+        each step without data. on_wait can stop the wait with an exception."""
+        if self.on_wait is not None:
+            t0 = time.monotonic()
+            while not select.select([self.s], [], [], WAIT_STEP)[0]:
+                self.on_wait(time.monotonic() - t0)
         d = self.s.recv(262144)
         if not d:
             raise ConnectionError('connection closed by server')
@@ -1368,6 +1379,106 @@ def node_proc(cfg, node, port, end, stop, pipe):
     pipe.close()
 
 
+class NodeFail(Exception):
+    """A check cannot read a node: the node is not ready after --node-wait, or it gives a reply that the check cannot
+    use."""
+
+    def __init__(self, node, reason):
+        super().__init__('node %s: %s' % (node, reason))
+        self.node = node
+        self.reason = reason
+
+
+class NotReadyReply(Exception):
+    """The SELECT after a new connection got a LOADING, BUSY, MASTERDOWN or TRYAGAIN reply."""
+
+
+def not_ready_reply(r):
+    """Return True if r is an error reply of a node that cannot serve the command now (LOADING, BUSY, ...)."""
+    return isinstance(r, RErr) and r.split(' ', 1)[0] in NOT_READY
+
+
+def net_reason(e):
+    """Return a short text for a network error of a node."""
+    if isinstance(e, (socket.timeout, TimeoutError)):
+        return 'gives no reply (timeout)'
+    if isinstance(e, ConnectionRefusedError):
+        return 'refuses the connection'
+    if isinstance(e, ConnectionError):
+        return 'closed the connection (%s: %s)' % (type(e).__name__, e)
+    return 'network error (%s: %s)' % (type(e).__name__, e)
+
+
+class NodeLink:
+    """A connection of a check to one node. It sends only reads, so it can send a command again. If the node answers
+    LOADING, BUSY, MASTERDOWN or TRYAGAIN, gives no reply, or closes the connection, it connects again and sends the
+    command again, until the node answers or the node is not ready for --node-wait seconds (Cluster.note_bad). Then it
+    raises NodeFail. Each pipeline starts with a PING: a node that loads its data answers SELECT, INFO and DEBUG
+    DIGEST with the part that it has loaded, but it answers PING with LOADING. 'epoch' counts the failures, so a SCAN
+    can start again from cursor 0. The SELECT of a database stays after a new connection."""
+
+    def __init__(self, cl, i, what):
+        self.cl = cl
+        self.i = i
+        self.name = cl.names[i]
+        self.what = what
+        self.c = None
+        self.db = None
+        self.epoch = 0
+        self.t_send = 0.0
+        self.cmd_name = ''
+
+    def close(self):
+        if self.c:
+            self.c.close()
+            self.c = None
+
+    def _on_wait(self, waited):
+        if self.cl.note_bad(self.i, 'gives no reply to %s for %.0f s' % (self.cmd_name, waited), self.what,
+                            self.t_send):
+            raise TimeoutError('no reply in --node-wait')
+
+    def pipe(self, cmds):
+        while True:
+            lost = self.cl.lost.get(self.name)
+            if lost:
+                raise NodeFail(self.name, lost)
+            self.cmd_name = ' '.join(str(x) for x in cmds[0][:2]) if cmds[0][0] == 'DEBUG' else str(cmds[0][0])
+            self.t_send = time.time()
+            try:
+                if self.c is None:
+                    self.c = Conn(HOST, self.cl.ports[self.i], self.cl.a.node_wait + WAIT_STEP, self._on_wait)
+                    if self.db is not None:
+                        r = self.c.cmd('SELECT', self.db)
+                        if not_ready_reply(r):
+                            raise NotReadyReply(r)
+                        if isinstance(r, RErr):
+                            raise NodeFail(self.name, 'SELECT %s replied %s' % (self.db, r))
+                reps = self.c.pipe([['PING']] + list(cmds))
+                bad = next((r for r in reps if not_ready_reply(r)), None)
+                reps = reps[1:]
+                if bad is None:
+                    self.cl.note_ok(self.i)
+                    if cmds[-1][0] == 'SELECT' and not isinstance(reps[-1], RErr):
+                        self.db = cmds[-1][1]
+                    return reps
+                reason = 'replies %s' % fmt(bad, 80)
+            except NotReadyReply as e:
+                self.close()
+                reason = 'replies %s' % fmt(e.args[0], 80)
+            except (OSError, ConnectionError) as e:
+                self.close()
+                reason = net_reason(e)
+            self.epoch += 1
+            if self.cl.note_bad(self.i, reason, self.what, self.t_send):
+                self.close()
+                raise NodeFail(self.name, self.cl.lost[self.name])
+            time.sleep(1.0)
+
+    def cmd(self, *args):
+        return self.pipe([args])[0]
+
+
 class Cluster:
     """The set of local MM nodes."""
 
@@ -1380,6 +1491,48 @@ class Cluster:
         self.pids = [0] * a.nodes
         self.srv = os.path.join(a.src, 'valkey-server')
         self.topo = self.topo_cmds()
+        self.lock = threading.Lock()
+        self.bad = {}
+        self.lost = {}
+
+    def note_bad(self, i, reason, what, since=None):
+        """Record that node i cannot serve a read of a check now. The wait for a node starts at its first failure and
+        ends when the node answers (note_ok). A node that is not ready for --node-wait seconds is lost: it stays lost,
+        and each later read of a check fails at once. Return True if the node is lost."""
+        nn = self.names[i]
+        now = time.time()
+        with self.lock:
+            if nn in self.lost:
+                return True
+            st = self.bad.get(i)
+            if st is None:
+                st = self.bad[i] = {'since': min(since or now, now), 'logged': now}
+                plog('%s: node %s %s. Wait until it answers, at most %d s (--node-wait).' % (
+                    what, nn, reason, self.a.node_wait))
+            st['reason'] = reason
+            waited = now - st['since']
+            if waited >= self.a.node_wait:
+                self.lost[nn] = 'not ready after %.0f s (--node-wait %d): %s, in the %s' % (
+                    waited, self.a.node_wait, reason, what)
+                plog('%s: node %s %s' % (what, nn, self.lost[nn]))
+                return True
+            if now - st['logged'] >= 15:
+                st['logged'] = now
+                plog('%s: node %s %s. The wait continues: %.0f s of %d s.' % (what, nn, reason, waited,
+                                                                               self.a.node_wait))
+        return False
+
+    def note_ok(self, i):
+        """Record that node i answered a read of a check."""
+        if i not in self.bad:
+            return
+        with self.lock:
+            st = self.bad.pop(i, None)
+        if st:
+            plog('node %s answers again after %.1f s' % (self.names[i], time.time() - st['since']))
+
+    def link_to(self, i, what):
+        return NodeLink(self, i, what)
 
     def topo_cmds(self):
         n = self.a.nodes
@@ -1467,14 +1620,28 @@ class Cluster:
             except (OSError, ConnectionError):
                 pass
         t = time.time()
-        while time.time() - t < 10 and any(self.alive(i) for i in range(self.a.nodes)):
+        while time.time() - t < 10 and any(self.own_pid(i) for i in range(self.a.nodes)):
             time.sleep(0.2)
         for i in range(self.a.nodes):
-            if self.pids[i] and self.alive(i):
+            if self.own_pid(i):
+                plog('node %s did not stop after SHUTDOWN in 10 s: kill -9 of pid %d' % (self.names[i], self.pids[i]))
                 try:
                     os.kill(self.pids[i], signal.SIGKILL)
                 except OSError:
                     pass
+
+    def own_pid(self, i):
+        """Return True if the process of node i (the pid that the harness started) still runs. A node that does not
+        answer (stopped, or in a long stall) still has its process. The check reads the process title, so a pid that
+        another process got later does not count."""
+        if not self.pids[i]:
+            return False
+        try:
+            with open('/proc/%d/cmdline' % self.pids[i], 'rb') as f:
+                title = f.read()
+        except OSError:
+            return False
+        return b'valkey-server' in title and (b':%d' % self.ports[i]) in title
 
 
 class Prober(threading.Thread):
@@ -1677,8 +1844,10 @@ class Faults(threading.Thread):
 def fn_libs(c):
     """Return the sorted (name, code) pairs of the function libraries of a node."""
     r = c.cmd('FUNCTION', 'LIST', 'WITHCODE')
+    if not isinstance(r, list):
+        return [('(reply)', str(r))]
     out = []
-    for lib in r if isinstance(r, list) else []:
+    for lib in r:
         d = {lib[j]: lib[j + 1] for j in range(0, len(lib) - 1, 2)}
         out.append((d.get('library_name'), d.get('library_code')))
     return sorted(out)
@@ -1686,59 +1855,65 @@ def fn_libs(c):
 
 def load_functions(cl, cfg):
     """Load the function libraries on node a and wait until all nodes have them. If they do not come, load them on each
-    node. Keep the FUNCTION DUMP payload for FUNCTION RESTORE."""
-    c = cl.conn(0)
-    for lib in (LIB_M, LIB_A):
-        r = c.cmd('FUNCTION', 'LOAD', 'REPLACE', lib)
-        if isinstance(r, RErr):
-            raise RuntimeError('FUNCTION LOAD on a: %s' % r)
-    cfg['fdump'] = c.cmd('FUNCTION', 'DUMP')
-    want = fn_libs(c)
-    c.close()
-    t = time.time()
-    while time.time() - t < 15:
-        got = []
-        for i in range(cl.a.nodes):
-            c = cl.conn(i)
-            got.append(fn_libs(c))
-            c.close()
-        if all(g == want for g in got):
-            plog('function libraries replicated to all nodes in %.1fs' % (time.time() - t))
-            return True
-        time.sleep(0.3)
-    plog('function libraries not on all nodes after 15s: load them on each node')
-    for i in range(cl.a.nodes):
-        c = cl.conn(i)
+    node. Keep the FUNCTION DUMP payload for FUNCTION RESTORE. A node that is not ready for --node-wait raises
+    NodeFail."""
+    c = cl.link_to(0, 'function load')
+    try:
         for lib in (LIB_M, LIB_A):
-            c.cmd('FUNCTION', 'LOAD', 'REPLACE', lib)
+            r = c.cmd('FUNCTION', 'LOAD', 'REPLACE', lib)
+            if isinstance(r, RErr):
+                raise NodeFail('a', 'FUNCTION LOAD replied %s' % r)
+        cfg['fdump'] = c.cmd('FUNCTION', 'DUMP')
+        want = fn_libs(c)
+    finally:
         c.close()
+    links = [cl.link_to(i, 'function load') for i in range(cl.a.nodes)]
+    try:
+        t = time.time()
+        while time.time() - t < 15:
+            if all(fn_libs(c) == want for c in links):
+                plog('function libraries replicated to all nodes in %.1fs' % (time.time() - t))
+                return True
+            time.sleep(0.3)
+        plog('function libraries not on all nodes after 15s: load them on each node')
+        for c in links:
+            for lib in (LIB_M, LIB_A):
+                r = c.cmd('FUNCTION', 'LOAD', 'REPLACE', lib)
+                if isinstance(r, RErr):
+                    raise NodeFail(c.name, 'FUNCTION LOAD replied %s' % r)
+    finally:
+        for c in links:
+            c.close()
     return False
 
 
 def check_functions(cl, timeout=30):
-    """Poll until all nodes have the same function libraries."""
+    """Poll until all nodes have the same function libraries. A node that is not ready for --node-wait raises
+    NodeFail."""
     t = time.time()
     libs = {}
-    while time.time() - t < timeout:
-        libs = {}
-        for i, nn in enumerate(cl.names):
-            c = cl.conn(i, 20)
-            libs[nn] = fn_libs(c)
+    links = [cl.link_to(i, 'function check') for i in range(cl.a.nodes)]
+    try:
+        while time.time() - t < timeout:
+            libs = {c.name: fn_libs(c) for c in links}
+            if len({repr(v) for v in libs.values()}) == 1:
+                return True, {nn: [x[0] for x in v] for nn, v in libs.items()}
+            time.sleep(1.0)
+    finally:
+        for c in links:
             c.close()
-        if len({repr(v) for v in libs.values()}) == 1:
-            return True, {nn: [x[0] for x in v] for nn, v in libs.items()}
-        time.sleep(1.0)
     return False, {nn: [(x[0], len(x[1] or ''), hash(x[1]) & 0xffff) for x in v] for nn, v in libs.items()}
 
 
 def prefill(cl, a):
     """Write about --prefill-mb MB with pipelined real writes, split over all nodes: strings of 1000 bytes and hashes of
-    8 fields of 100 bytes. The keys are 'f:<node>:<n>' and 'f:h:<node>:<n>'."""
+    8 fields of 100 bytes. The keys are 'f:<node>:<n>' and 'f:h:<node>:<n>'. The writes set fixed values, so a
+    pipeline can go again after a LOADING reply or a lost connection."""
     target = a.prefill_mb * 1024 * 1024 // a.nodes
     errs = []
 
     def one(i):
-        c = cl.conn(i, 120)
+        c = cl.link_to(i, 'prefill')
         rnd = random.Random(a.seed * 7 + i)
         done = 0
         n = 0
@@ -1762,6 +1937,8 @@ def prefill(cl, a):
                 for r in c.pipe(cmds):
                     if isinstance(r, RErr):
                         errs.append(str(r))
+        except NodeFail as e:
+            errs.append(str(e))
         finally:
             c.close()
     ths = [threading.Thread(target=one, args=(i,)) for i in range(a.nodes)]
@@ -1782,41 +1959,84 @@ def pctl(vals, p):
     return s[min(len(s) - 1, int(len(s) * p))]
 
 
-def wait_converge(cl, timeout, need=3):
-    """Poll until the digests of all nodes are equal for 'need' polls in a row."""
+def wait_converge(cl, timeout, need=3, what='convergence wait'):
+    """Poll until the digests of all nodes are equal for 'need' polls in a row. A node that answers LOADING, BUSY,
+    MASTERDOWN or TRYAGAIN (also to the PING in front of the poll), gives no reply, or closes the connection is not
+    ready. The timeout does not count the time while a node is not ready: a node that loads its data gets the full
+    timeout after the load. The wait for a node ends when it answers or when it is lost (--node-wait). The wait stops
+    at once when a node is lost. Another error reply is not equal, but it is not a wait for the node. Return
+    (converged, seconds to the first equal poll, the last poll of each node)."""
     t0 = time.time()
     good = 0
     first = None
     last = {}
-    while time.time() - t0 < timeout:
+    paused = 0.0
+    t_prev = t0
+    while True:
         row = {}
-        for i in range(cl.a.nodes):
+        for i, nn in enumerate(cl.names):
+            if nn in cl.lost:
+                row[nn] = {'error': cl.lost[nn], 'not_ready': True}
+                continue
+            bad = None
+            wait = True
+            t_send = time.time()
             try:
-                c = cl.conn(i, 20)
-                info = parse_info(c.cmd('INFO', 'multimaster'))
-                dg = c.cmd('DEBUG', 'DIGEST')
-                c.close()
-                row[cl.names[i]] = {'mm_digest': info.get('mm_digest'), 'digest': dg, 'mm_status': info.get('mm_status'),
-                                    'mm_ops_entries': info.get('mm_ops_entries'),
-                                    'mm_pending_frames': info.get('mm_pending_frames'),
-                                    'mm_divergence_detected': info.get('mm_divergence_detected')}
+                c = Conn(HOST, cl.ports[i], max(20, min(cl.a.node_wait, 120)))
+                try:
+                    pong, info, dg = c.pipe([['PING'], ['INFO', 'multimaster'], ['DEBUG', 'DIGEST']])
+                finally:
+                    c.close()
+                for r in (pong, info, dg):
+                    if isinstance(r, RErr):
+                        bad = 'replies %s' % fmt(r, 80)
+                        wait = not_ready_reply(r)
+                        break
             except (OSError, ConnectionError) as e:
-                row[cl.names[i]] = {'error': str(e)}
+                bad = net_reason(e)
+            if bad:
+                row[nn] = {'error': bad, 'not_ready': wait}
+                if wait:
+                    cl.note_bad(i, bad, what, t_send)
+                else:
+                    cl.note_ok(i)
+                continue
+            cl.note_ok(i)
+            info = parse_info(info)
+            row[nn] = {'mm_digest': info.get('mm_digest'), 'digest': dg, 'mm_status': info.get('mm_status'),
+                       'mm_ops_entries': info.get('mm_ops_entries'),
+                       'mm_pending_frames': info.get('mm_pending_frames'),
+                       'mm_divergence_detected': info.get('mm_divergence_detected')}
         last = row
         vals = list(row.values())
         okp = all('error' not in v for v in vals) and len({v['digest'] for v in vals}) == 1 and \
             len({v['mm_digest'] for v in vals}) == 1
+        now = time.time()
+        if any(v.get('not_ready') for v in vals):
+            paused += now - t_prev
+        t_prev = now
         if okp:
             if good == 0:
-                first = time.time() - t0
+                first = now - t0
             good += 1
-            if good >= need:
-                return True, first, last
         else:
             good = 0
             first = None
+        if good >= need or cl.lost or now - t0 - paused >= timeout:
+            if paused >= 1:
+                plog('%s: %.0f s of the wait were for a node that was not ready (not counted in the timeout)' % (
+                    what, paused))
+            return good >= need, first, last
         time.sleep(1.0)
-    return False, None, last
+
+
+def not_ready_text(cl, row=None):
+    """Return a text that names the nodes that are lost or not ready ('' if none)."""
+    out = ['node %s %s' % (nn, r) for nn, r in sorted(cl.lost.items())]
+    for nn, v in sorted((row or {}).items()):
+        if 'error' in v and nn not in cl.lost:
+            out.append('node %s %s' % (nn, v['error']))
+    return '. '.join(out)
 
 
 def fmt(v, n=120):
@@ -1829,102 +2049,126 @@ def num_expected(m, key, field=''):
     return e[0], e[0] + e[2], e[0] + e[1]
 
 
-def check_model(cl, model, a, kill_used):
-    """Compare each node with the expected values of the model keys."""
+def check_model(cl, model, a):
+    """Compare each node with the expected values of the model keys. Return the mismatches, and the problems that stop
+    the check of a key or a node: an error reply, a reply in a wrong form, or a node that is not ready (--node-wait).
+    The check continues with the next key or node."""
     mism = []
-    notes = []
-    nm = a.model_keys
-    hll_tol = a.hll_tol
+    probs = []
     for i, nn in enumerate(cl.names):
-        c = cl.conn(i, 120)
+        c = cl.link_to(i, 'model check')
+        try:
+            check_model_node(c, nn, model, a, mism, probs)
+        except NodeFail as e:
+            probs.append('node %s not checked: %s' % (nn, e.reason))
+        finally:
+            c.close()
+    return mism, probs
 
-        def add(key, kind, exp, got, delta='', hard=True):
-            mism.append({'key': key, 'node': nn, 'kind': kind, 'expected': fmt(exp), 'got': fmt(got),
-                         'delta': fmt(delta), 'hard': hard})
 
-        def setcheck(key, got_list, dupcheck=True):
-            acked, maybe = model.sets.get(key, [set(), set()])
-            gs = set(got_list)
-            if dupcheck and len(gs) != len(got_list):
-                add(key, 'duplicates', 'unique elements', '%d elements, %d unique' % (len(got_list), len(gs)),
-                    len(got_list) - len(gs))
-            miss = acked - gs
-            extra = gs - acked - maybe
-            if miss:
-                add(key, 'missing elements', '%d acked' % len(acked), '%d missing, e.g. %s' % (len(miss), sorted(miss)[:5]),
-                    -len(miss))
-            if extra:
-                add(key, 'unexpected elements', '%d acked' % len(acked), '%d extra, e.g. %s' % (len(extra), sorted(extra)[:5]),
-                    len(extra))
+def check_model_node(c, nn, model, a, mism, probs):
+    """Compare one node with the expected values of the model keys."""
 
-        for k in range(nm):
-            key = 'm:c:%d' % k
-            r = c.cmd('GET', key)
-            exp, lo, hi = num_expected(model, key)
-            got = int(r) if r is not None else 0
+    def add(key, kind, exp, got, delta='', hard=True):
+        mism.append({'key': key, 'node': nn, 'kind': kind, 'expected': fmt(exp), 'got': fmt(got),
+                     'delta': fmt(delta), 'hard': hard})
+
+    def setcheck(key, got_list, dupcheck=True):
+        acked, maybe = model.sets.get(key, [set(), set()])
+        gs = set(got_list)
+        if dupcheck and len(gs) != len(got_list):
+            add(key, 'duplicates', 'unique elements', '%d elements, %d unique' % (len(got_list), len(gs)),
+                len(got_list) - len(gs))
+        miss = acked - gs
+        extra = gs - acked - maybe
+        if miss:
+            add(key, 'missing elements', '%d acked' % len(acked), '%d missing, e.g. %s' % (len(miss), sorted(miss)[:5]),
+                -len(miss))
+        if extra:
+            add(key, 'unexpected elements', '%d acked' % len(acked),
+                '%d extra, e.g. %s' % (len(extra), sorted(extra)[:5]), len(extra))
+
+    def rd(key, *cmd):
+        r = c.cmd(*cmd)
+        if isinstance(r, RErr):
+            raise ValueError('%s replied %s' % (cmd[0], fmt(r, 100)))
+        return r
+
+    def counter(key):
+        r = rd(key, 'GET', key)
+        exp, lo, hi = num_expected(model, key)
+        got = int(r) if r is not None else 0
+        if not lo <= got <= hi:
+            add(key, 'counter', exp if lo == hi else '%d..%d' % (lo, hi), got, got - exp)
+
+    def hashf(key):
+        r = rd(key, 'HGETALL', key)
+        h = {r[j]: int(r[j + 1]) for j in range(0, len(r), 2)}
+        fl = {f for (kk, f) in model.num if kk == key}
+        for f in sorted(fl | set(h)):
+            exp, lo, hi = num_expected(model, key, f)
+            got = h.get(f, 0)
             if not lo <= got <= hi:
-                add(key, 'counter', exp if lo == hi else '%d..%d' % (lo, hi), got, got - exp)
-            key = 'm:h:%d' % k
-            r = c.cmd('HGETALL', key)
-            h = {r[j]: int(r[j + 1]) for j in range(0, len(r), 2)}
-            fl = {f for (kk, f) in model.num if kk == key}
-            for f in sorted(fl | set(h)):
-                exp, lo, hi = num_expected(model, key, f)
-                got = h.get(f, 0)
-                if not lo <= got <= hi:
-                    add(key + ' ' + f, 'hash field', exp if lo == hi else '%d..%d' % (lo, hi), got, got - exp)
-            key = 'm:s:%d' % k
-            setcheck(key, c.cmd('SMEMBERS', key))
-            key = 'm:l:%d' % k
-            setcheck(key, c.cmd('LRANGE', key, 0, -1))
-            key = 'm:z:%d' % k
-            r = c.cmd('ZRANGE', key, 0, -1, 'WITHSCORES')
-            z = {r[j]: float(r[j + 1]) for j in range(0, len(r), 2)}
-            ms = {f for (kk, f) in model.num if kk == key}
-            for f in sorted(ms | set(z)):
-                exp, lo, hi = num_expected(model, key, f)
-                got = z.get(f, 0.0)
-                if not lo - 1e-9 <= got <= hi + 1e-9:
-                    add(key + ' ' + f, 'zset member', exp if lo == hi else '%d..%d' % (lo, hi), got, got - exp)
-            key = 'm:x:%d' % k
-            ents = []
-            last = '-'
-            while True:
-                part = c.cmd('XRANGE', key, last, '+', 'COUNT', 2000)
-                if not part:
-                    break
-                ents += part
-                if len(part) < 2000:
-                    break
-                last = '(' + part[-1][0]
-            toks = [e[1][1] for e in ents]
-            exp, lo, hi = num_expected(model, key, '#')
-            if not lo <= len(ents) <= hi:
-                add(key, 'stream length', exp if lo == hi else '%d..%d' % (lo, hi), len(ents), len(ents) - exp)
-            setcheck(key, toks)
-            key = 'm:p:%d' % k
-            r = c.cmd('PFCOUNT', key)
-            acked, maybe = model.sets.get(key, [set(), set()])
-            exp = len(acked)
-            if isinstance(r, RErr):
-                add(key, 'hll', exp, r, '')
-            else:
-                tol = max(1.0, exp * hll_tol)
-                hard_tol = max(1.0, exp * hll_tol * 2.5)
-                if not exp - len(maybe) - tol <= r <= exp + len(maybe) + tol:
-                    add(key, 'hll cardinality (%.2f%%)' % (100.0 * (r - exp) / exp if exp else 0), exp, r, r - exp,
-                        hard=not (abs(r - exp) <= hard_tol + len(maybe)))
-            key = 'm:a:%d' % k
-            r = c.cmd('GET', key)
-            toks = [x + ';' for x in (r or '').split(';') if x]
-            setcheck(key, toks)
-        c.close()
-    return mism, notes
+                add(key + ' ' + f, 'hash field', exp if lo == hi else '%d..%d' % (lo, hi), got, got - exp)
+
+    def zset(key):
+        r = rd(key, 'ZRANGE', key, 0, -1, 'WITHSCORES')
+        z = {r[j]: float(r[j + 1]) for j in range(0, len(r), 2)}
+        ms = {f for (kk, f) in model.num if kk == key}
+        for f in sorted(ms | set(z)):
+            exp, lo, hi = num_expected(model, key, f)
+            got = z.get(f, 0.0)
+            if not lo - 1e-9 <= got <= hi + 1e-9:
+                add(key + ' ' + f, 'zset member', exp if lo == hi else '%d..%d' % (lo, hi), got, got - exp)
+
+    def stream(key):
+        ents = []
+        last = '-'
+        while True:
+            part = rd(key, 'XRANGE', key, last, '+', 'COUNT', 2000)
+            if not part:
+                break
+            ents += part
+            if len(part) < 2000:
+                break
+            last = '(' + part[-1][0]
+        toks = [e[1][1] for e in ents]
+        exp, lo, hi = num_expected(model, key, '#')
+        if not lo <= len(ents) <= hi:
+            add(key, 'stream length', exp if lo == hi else '%d..%d' % (lo, hi), len(ents), len(ents) - exp)
+        setcheck(key, toks)
+
+    def hll(key):
+        r = rd(key, 'PFCOUNT', key)
+        acked, maybe = model.sets.get(key, [set(), set()])
+        exp = len(acked)
+        tol = max(1.0, exp * a.hll_tol)
+        hard_tol = max(1.0, exp * a.hll_tol * 2.5)
+        if not exp - len(maybe) - tol <= r <= exp + len(maybe) + tol:
+            add(key, 'hll cardinality (%.2f%%)' % (100.0 * (r - exp) / exp if exp else 0), exp, r, r - exp,
+                hard=not (abs(r - exp) <= hard_tol + len(maybe)))
+
+    def append(key):
+        r = rd(key, 'GET', key)
+        setcheck(key, [x + ';' for x in (r or '').split(';') if x])
+
+    checks = [('c', counter), ('h', hashf), ('s', lambda k: setcheck(k, rd(k, 'SMEMBERS', k))),
+              ('l', lambda k: setcheck(k, rd(k, 'LRANGE', k, 0, -1))), ('z', zset), ('x', stream), ('p', hll),
+              ('a', append)]
+    for k in range(a.model_keys):
+        for fam, fn in checks:
+            key = 'm:%s:%d' % (fam, k)
+            try:
+                fn(key)
+            except (ValueError, TypeError, IndexError, AttributeError) as e:
+                probs.append('node %s %s: %s' % (nn, key, fmt(e, 160)))
 
 
 def hash_items(c, key):
     """Return the sorted (field, value) pairs of a hash. A field with a TTL gets '@<expire time in ms>' after the value."""
     r = c.cmd('HGETALL', key)
+    if not isinstance(r, list):
+        return [('(reply)', str(r))]
     fl = [r[j] for j in range(0, len(r), 2)]
     ex = c.cmd('HPEXPIRETIME', key, 'FIELDS', len(fl), *fl) if fl else []
     if not isinstance(ex, list):
@@ -1954,47 +2198,67 @@ def path_items(c, key):
 
 
 def dump_val(c, key, typ):
+    """Return the first elements of a key for the report. An error reply shows as its text."""
     if typ == 'string':
         return fmt(c.cmd('GET', key), 200)
-    if typ == 'list':
-        return c.cmd('LRANGE', key, 0, 19)
-    if typ == 'set':
-        return sorted(c.cmd('SMEMBERS', key))[:20]
-    if typ == 'zset':
-        return c.cmd('ZRANGE', key, 0, 19, 'WITHSCORES')
     if typ == 'hash':
         return hash_items(c, key)[:20]
     if typ == 'pathhash':
         return path_items(c, key)[:20]
-    if typ == 'stream':
-        return [c.cmd('XLEN', key), c.cmd('XRANGE', key, '-', '+', 'COUNT', 20)]
-    return None
+    cmds = {'list': [['LRANGE', key, 0, 19]], 'set': [['SMEMBERS', key]],
+            'zset': [['ZRANGE', key, 0, 19, 'WITHSCORES']],
+            'stream': [['XLEN', key], ['XRANGE', key, '-', '+', 'COUNT', 20]]}.get(typ)
+    if not cmds:
+        return None
+    r = c.pipe(cmds)
+    bad = [x for x in r if isinstance(x, RErr)]
+    if bad:
+        return str(bad[0])
+    if typ == 'set':
+        return sorted(r[0])[:20]
+    return r if typ == 'stream' else r[0]
 
 
 def full_elems(c, key, typ):
-    if typ == 'set':
-        return set(c.cmd('SMEMBERS', key))
+    """Return all elements of a key, to find the missing elements. None for another type or an error reply."""
     if typ == 'hash':
-        return {'%s=%s' % x for x in hash_items(c, key)}
+        items = hash_items(c, key)
+        return None if items and items[0][0] == '(reply)' else {'%s=%s' % x for x in items}
     if typ == 'pathhash':
         return {'%s|%s=%s' % x for x in path_items(c, key)}
+    cmd = {'set': ['SMEMBERS', key], 'zset': ['ZRANGE', key, 0, -1, 'WITHSCORES'],
+           'list': ['LRANGE', key, 0, -1]}.get(typ)
+    if not cmd:
+        return None
+    r = c.cmd(*cmd)
+    if not isinstance(r, list):
+        return None
+    if typ == 'set':
+        return set(r)
     if typ == 'zset':
-        r = c.cmd('ZRANGE', key, 0, -1, 'WITHSCORES')
         return {'%s=%s' % (r[j], r[j + 1]) for j in range(0, len(r), 2)}
-    if typ == 'list':
-        return collections.Counter(c.cmd('LRANGE', key, 0, -1))
-    return None
+    return collections.Counter(r)
 
 
-def scan_all(c):
-    keys = set()
-    cur = '0'
+def scan_keys(c, pat=None):
+    """Return all keys of the selected database (only the keys that match pat, if given). If the connection had a
+    failure during the scan (c.epoch changed: the node can have loaded its data again), scan again from cursor 0. A
+    reply that is not a SCAN reply raises NodeFail."""
     while True:
-        r = c.cmd('SCAN', cur, 'COUNT', 1000)
-        cur = r[0]
-        keys.update(r[1])
-        if cur == '0':
+        epoch = c.epoch
+        keys = set()
+        cur = '0'
+        while True:
+            r = c.cmd('SCAN', cur, 'COUNT', 1000, *(('MATCH', pat) if pat else ()))
+            if not (isinstance(r, list) and len(r) == 2 and isinstance(r[1], list)):
+                raise NodeFail(c.name, 'SCAN replied %s' % fmt(r, 100))
+            cur = r[0]
+            keys.update(r[1])
+            if cur == '0' or c.epoch != epoch:
+                break
+        if c.epoch == epoch:
             return keys
+        plog('%s: node %s had a failure during SCAN. The SCAN starts again at cursor 0.' % (c.what, c.name))
 
 
 def digest_pass(cl, conns, keys):
@@ -2018,16 +2282,36 @@ def digest_pass(cl, conns, keys):
     return diff
 
 
+def empty_diff(error=None):
+    """Return the result of a key diff that did not run (or did not end)."""
+    d = {'total_keys': 0, 'diff_count': 0, 'only_on_some_nodes': 0, 'transient_resolved': 0, 'hll_cache_only': 0,
+         'keys_per_node': {}, 'diffs': []}
+    if error:
+        d['error'] = error
+    return d
+
+
 def check_diff(cl, a):
-    """Compare each key of each database that the run uses on all nodes. A key outside db 0 shows as '<db>/<key>'."""
-    conns = [cl.conn(i, 300) for i in range(a.nodes)]
+    """Compare each key of each database that the run uses on all nodes. A key outside db 0 shows as '<db>/<key>'.
+    A node that is not ready for --node-wait raises NodeFail."""
+    conns = [cl.link_to(i, 'key diff') for i in range(a.nodes)]
+    try:
+        return check_diff_dbs(cl, a, conns)
+    finally:
+        for c in conns:
+            c.close()
+
+
+def check_diff_dbs(cl, a, conns):
     counts = {nn: 0 for nn in cl.names}
-    tot = {'total_keys': 0, 'diff_count': 0, 'only_on_some_nodes': 0, 'transient_resolved': 0, 'hll_cache_only': 0}
+    tot = empty_diff()
     out = []
     for db in range(NDB):
         for c in conns:
-            c.cmd('SELECT', db)
-        per = [scan_all(c) for c in conns]
+            r = c.cmd('SELECT', db)
+            if isinstance(r, RErr):
+                raise NodeFail(c.name, 'SELECT %d replied %s' % (db, r))
+        per = [scan_keys(c) for c in conns]
         allk = set().union(*per)
         for i in range(a.nodes):
             counts[cl.names[i]] += len(per[i])
@@ -2087,8 +2371,6 @@ def check_diff(cl, a):
                     if hint:
                         e['hint'] = hint
             out.append(e)
-    for c in conns:
-        c.close()
     tot['keys_per_node'] = counts
     tot['diffs'] = out
     return tot
@@ -2246,6 +2528,8 @@ def render_text(S):
     L.append('')
     L.append('Per-command calls (total): ' + ', '.join('%s=%d' % (k, v) for k, v in sorted(S['calls'].items(), key=lambda x: -x[1])))
     L.append('')
+    for x in S['model'].get('not_checked', [])[:20]:
+        L.append('Model check: not checked: %s' % x)
     L.append('Model mismatches: %d' % len(S['model']['mismatches']))
     for m in S['model']['mismatches'][:40]:
         L.append('  %s node %s [%s]%s expected=%s got=%s delta=%s' % (m['key'], m['node'], m['kind'],
@@ -2570,6 +2854,8 @@ def bulk_get(c, keys):
     for s in range(0, len(keys), 500):
         ch = keys[s:s + 500]
         r = c.cmd('MGET', *ch)
+        if not isinstance(r, list):
+            r = [RErr('MGET replied %s' % fmt(r, 80))] * len(ch)
         for k, v in zip(ch, r):
             out[k] = RErr('WRONGTYPE the key is not a string') if v is None else v
     return out
@@ -3313,7 +3599,6 @@ def bench_worker(bc, tname, node, client, port, n_ops, go, readyq, vqs, pipe):
     try:
         out = bench_worker_run(bc, tname, node, client, port, n_ops, go, readyq, vqs, st)
     except Exception:
-        import traceback
         out = {'fatal': traceback.format_exc()}
         if not st['ready']:
             readyq.put(1)
@@ -3431,15 +3716,26 @@ def probe_seen(rep, want):
 
 
 def bench_prober(bc, node, port, q, pipe):
+    """Run the visibility prober of one node and send its result. An exception of the prober goes into the result."""
+    st = {'res': {}, 'errors': 0, 'polls': 0}
+    try:
+        bench_prober_run(bc, port, q, st)
+    except Exception:
+        st['fatal'] = traceback.format_exc()
+    pipe.send(st)
+    pipe.close()
+
+
+def bench_prober_run(bc, port, q, st):
     """Visibility prober of one node: poll each sample of the other nodes until it is visible on this node. A sample
     is polled again after max(--vis-poll-ms, age / 20), at most 200 ms, so a long wait does not load the node. A sample
-    that is visible only after --vis-timeout (for example a reply that a stopped node gives late) is a timeout."""
+    that is visible only after --vis-timeout (for example a reply that a stopped node gives late) is a timeout. A
+    LOADING or BUSY reply is not visible."""
     base = bc['vis_poll_ms'] / 1000.0
     tmo = bc['vis_timeout']
     pend = {}
-    res = {}
+    res = st['res']
     removed = set()
-    perr = polls = 0
     ended = False
     conn = None
     while True:
@@ -3467,24 +3763,29 @@ def bench_prober(bc, node, port, q, pipe):
             break
         now = time.monotonic()
         due = [s for s, p in pend.items() if p[3] <= now]
+        for s in [s for s in due if now - pend[s][0] >= tmo]:
+            res[s] = (pend[s][5], None, pend[s][4])
+            del pend[s]
+        due = [s for s in due if s in pend]
         if not due:
             continue
         if conn is None:
             try:
                 conn = Conn(HOST, port, 30.0)
             except OSError:
-                perr += 1
+                st['errors'] += 1
                 time.sleep(max(base, 0.05))
                 continue
         try:
             reps = conn.pipe([pend[s][1] for s in due])
         except (OSError, ConnectionError):
-            perr += 1
+            st['errors'] += 1
             conn.close()
             conn = None
+            time.sleep(max(base, 0.05))
             continue
         t = time.monotonic()
-        polls += len(due)
+        st['polls'] += len(due)
         for s, rep in zip(due, reps):
             p = pend[s]
             if probe_seen(rep, p[2]):
@@ -3497,35 +3798,23 @@ def bench_prober(bc, node, port, q, pipe):
                 p[3] = t + min(0.2, max(base, (t - p[0]) / 20.0))
     if conn:
         conn.close()
-    pipe.send({'res': res, 'errors': perr, 'polls': polls})
-    pipe.close()
-
-
-def scan_match(c, pat):
-    keys = set()
-    cur = '0'
-    while True:
-        r = c.cmd('SCAN', cur, 'MATCH', pat, 'COUNT', 1000)
-        cur = r[0]
-        keys.update(r[1])
-        if cur == '0':
-            return keys
 
 
 def bench_snapshots(cl, T):
     """Read the keys of the type on all nodes at the same time. Return a list with one snapshot (or an error) for
-    each node."""
+    each node. A node that is not ready waits as in NodeLink."""
     out = [None] * cl.a.nodes
 
     def one(i):
+        c = cl.link_to(i, 'bench %s check' % T.name)
         try:
-            c = cl.conn(i, 300)
-            try:
-                out[i] = T.read(c, sorted(scan_match(c, '%s%s:*' % (BENCH_PRE, T.name))))
-            finally:
-                c.close()
-        except (OSError, ConnectionError) as e:
-            out[i] = RErr('%s %s' % (type(e).__name__, e))
+            out[i] = T.read(c, sorted(scan_keys(c, '%s%s:*' % (BENCH_PRE, T.name))))
+        except NodeFail as e:
+            out[i] = RErr('node not ready: %s' % e.reason)
+        except Exception as e:
+            out[i] = RErr('read failed: %s: %s' % (type(e).__name__, e))
+        finally:
+            c.close()
     ths = [threading.Thread(target=one, args=(i,)) for i in range(cl.a.nodes)]
     for th in ths:
         th.start()
@@ -3536,7 +3825,7 @@ def bench_snapshots(cl, T):
 
 def bench_digests(conns, keys):
     """Return, for each node, the list of (TYPE, DEBUG DIGEST-VALUE) of the keys, read at the same time on all
-    nodes."""
+    nodes, or an error text."""
     out = [None] * len(conns)
 
     def one(i):
@@ -3548,8 +3837,10 @@ def bench_digests(conns, keys):
                     cmds += [['TYPE', k], ['DEBUG', 'DIGEST-VALUE', k]]
                 r += conns[i].pipe(cmds)
             out[i] = r
-        except (OSError, ConnectionError) as e:
+        except NodeFail as e:
             out[i] = 'error %s' % e
+        except Exception as e:
+            out[i] = 'error %s: %s' % (type(e).__name__, e)
     ths = [threading.Thread(target=one, args=(i,)) for i in range(len(conns))]
     for th in ths:
         th.start()
@@ -3568,7 +3859,10 @@ def bench_check(cl, T, m, prep):
         if isinstance(s, RErr):
             P.add('wrong', 'node', 'read failed: %s' % s)
         else:
-            T.check(P, m, prep, s)
+            try:
+                T.check(P, m, prep, s)
+            except Exception as e:
+                P.add('wrong', 'node', 'check failed: %s: %s' % (type(e).__name__, e))
         probs.append(P)
     return snaps, probs, all(s == snaps[0] for s in snaps[1:])
 
@@ -3577,18 +3871,24 @@ def bench_converge(cl, T, m, prep, keys, t_end, timeout):
     """Find the time from the end of the load until all nodes have the complete state. A fast poll reads TYPE and
     DEBUG DIGEST-VALUE of the written keys on all nodes. When all nodes give the same result, the full integrity check
     reads and checks all keys. If it passes, and the digests did not change during the check, the state at the end of
-    that poll was complete: that time is the convergence time. Else the poll continues until the timeout. Return the
-    time (None if not converged), the result of the last check, and the numbers of polls and checks."""
-    conns = [cl.conn(i, 300) for i in range(cl.a.nodes)]
+    that poll was complete: that time is the convergence time. Else the poll continues until the timeout. A node that
+    is not ready makes a poll wait (NodeLink). The timeout does not count a poll with such a wait. A lost node stops
+    the poll at once. Return the time (None if not converged), the result of the last check, and the numbers of polls
+    and checks."""
+    conns = [cl.link_to(i, 'bench %s convergence' % T.name) for i in range(cl.a.nodes)]
     polls = rounds = 0
+    paused = 0.0
     try:
         while True:
             t0 = time.monotonic()
+            ep = [c.epoch for c in conns]
             dg = bench_digests(conns, keys)
             t1 = time.monotonic()
+            if [c.epoch for c in conns] != ep:
+                paused += t1 - t0
             polls += 1
             same = all(isinstance(d, list) for d in dg) and all(d == dg[0] for d in dg[1:])
-            late = t1 - t_end >= timeout
+            late = t1 - t_end - paused >= timeout or bool(cl.lost)
             if same or late:
                 snaps, probs, equal = bench_check(cl, T, m, prep)
                 rounds += 1
@@ -3604,12 +3904,13 @@ def bench_converge(cl, T, m, prep, keys, t_end, timeout):
 
 
 def bench_digest(cl, T):
-    """Compare DEBUG DIGEST-VALUE and TYPE of each key of the type on all nodes. Retry a key that differs 3 times."""
-    conns = [cl.conn(i, 300) for i in range(cl.a.nodes)]
+    """Compare DEBUG DIGEST-VALUE and TYPE of each key of the type on all nodes. Retry a key that differs 3 times. A
+    node that is not ready for --node-wait raises NodeFail."""
+    conns = [cl.link_to(i, 'bench %s digest' % T.name) for i in range(cl.a.nodes)]
     try:
         keys = set()
         for c in conns:
-            keys |= scan_match(c, '%s%s:*' % (BENCH_PRE, T.name))
+            keys |= scan_keys(c, '%s%s:*' % (BENCH_PRE, T.name))
         diff = digest_pass(cl, conns, keys)
         for _ in range(3):
             if not diff:
@@ -3662,8 +3963,13 @@ def bench_type(a, cl, bc, T):
             p.start()
             wprocs.append(p)
             wpipes.append(rp)
-    for _ in wprocs:
-        readyq.get(timeout=120)
+    try:
+        for _ in wprocs:
+            readyq.get(timeout=120)
+    except queue.Empty:
+        for p in wprocs + pprocs:
+            p.terminate()
+        raise RuntimeError('the worker processes of the bench did not start in 120 s')
     go.set()
     model = BModel()
     results = []
@@ -3696,17 +4002,30 @@ def bench_type(a, cl, bc, T):
     conv, snaps, probs, equal, polls_c, rounds = bench_converge(cl, T, model, prep, model.keys(), t_end,
                                                                 a.converge_timeout)
     cpu1 = server_cpu(cl)
-    nkeys, ddiff = bench_digest(cl, T)
+    try:
+        nkeys, ddiff = bench_digest(cl, T)
+    except NodeFail as e:
+        nkeys, ddiff = 0, {}
+        fatal.append('digest compare not done: %s' % e)
     vres = {}
     perr = polls = 0
     for rp, p in zip(ppipes, pprocs):
         if rp.poll(bc['vis_timeout'] + 120):
-            r = rp.recv()
+            try:
+                r = rp.recv()
+            except EOFError:
+                r = {'res': {}, 'errors': 1, 'polls': 0, 'fatal': 'prober process ended without a result'}
             perr += r['errors']
             polls += r['polls']
+            if r.get('fatal'):
+                fatal.append('prober: %s' % r['fatal'])
             for sid, v in r['res'].items():
                 vres.setdefault(sid, []).append(v[1])
+        else:
+            fatal.append('prober process sent no result in %d s' % (bc['vis_timeout'] + 120))
         p.join(10)
+        if p.is_alive():
+            p.terminate()
     lat = sorted(x for r in results for x in r['lat'])
     samples = sum(r['samples'] for r in results)
     vis, tmo_n, removed, lost = [], 0, 0, 0
@@ -3755,13 +4074,17 @@ def bench_type(a, cl, bc, T):
                          if cpu0[i] is not None and cpu1[i] is not None},
     })
     why = []
+    lost = not_ready_text(cl)
+    if lost:
+        why.append(lost)
+        row['node_not_ready'] = lost
     if row['err']:
         why.append('%d write errors' % row['err'])
     if row['aborted'] or fatal:
-        why.append('%d writes not sent, %d worker failures' % (row['aborted'], len(fatal)))
+        why.append('%d writes not sent, %d process or check failures' % (row['aborted'], len(fatal)))
     if T.vis and tmo_n:
         why.append('%d visibility timeouts' % tmo_n)
-    if conv is None:
+    if conv is None and not lost:
         why.append('no converged state in %ds' % a.converge_timeout)
     if not integ:
         why.append('integrity: %s%s%s' % (', '.join('%s %d' % kv for kv in sorted(pn.items())) or 'no model problem',
@@ -3852,8 +4175,8 @@ def render_bench(B):
         'Converge', 'Integrity')
     L.append(hdr)
     for r in B['rows']:
-        if r.get('status') == 'SKIP':
-            L.append('%-10s %-7s %s' % (r['type'], 'SKIP', r['why'][0]))
+        if r.get('status') == 'SKIP' or r.get('not_run'):
+            L.append('%-10s %-7s %s' % (r['type'], r['status'], r['why'][0]))
             continue
         L.append('%-10s %-7s %-7d %-4d %-10s %-10s %-11s %-11s %-11s %-9s %-11s %s' % (
             r['type'], r['status'], r['ok'], r['err'], fms(r['local_p50']), fms(r['local_p99']), fms(r['local_max']),
@@ -3863,7 +4186,7 @@ def render_bench(B):
     L.append('')
     L.append('Details')
     for r in B['rows']:
-        if r.get('status') == 'SKIP':
+        if r.get('status') == 'SKIP' or r.get('not_run'):
             continue
         L.append('  %-9s load %.2f s, %.0f writes/s; samples %d (visible %d, removed before seen %d), '
                  'vis max %s, probe polls %d; %d digest polls, %d full checks; %d keys, elements %s; server CPU s '
@@ -3879,7 +4202,7 @@ def render_bench(B):
         for e in r['errors'][:5]:
             L.append('            error x%d %s' % (e['count'], fmt(e['example'], 120)))
         for f in r['fatal'][:2]:
-            L.append('            worker failure: %s' % fmt(f.strip().splitlines()[-1], 160))
+            L.append('            failure: %s' % fmt((f.strip().splitlines() or [''])[-1], 160))
         for nn, p in r['problems'].items():
             for kind, exs in p['examples'].items():
                 for x in exs[:3]:
@@ -3889,6 +4212,10 @@ def render_bench(B):
         for k, v in r['notes'].items():
             L.append('            note: %s x%d' % (k, v))
     L.append('')
+    if B.get('nodes_msg'):
+        L.append('Nodes: %s' % B['nodes_msg'])
+    if B.get('harness_error'):
+        L.append('Harness error: %s' % B['harness_error'])
     L.append('Dataset: %s' % B['final']['msg'])
     L.append('Logs: %s' % B['logs_msg'])
     L.append('RESULT: %s' % B['verdict'])
@@ -3921,77 +4248,66 @@ def parse_mix(a, p):
 
 
 def run_bench(a, cl, cfg, S, run_dir):
-    """Run the bench for each type, one after the other, on the same nodes. Write bench.txt and bench.json."""
-    c = cl.conn(0)
-    avail = {}
-    for t, T in BENCH_TYPES.items():
-        if T.need:
-            r = c.cmd('COMMAND', 'INFO', T.need)
-            avail[t] = isinstance(r, list) and bool(r) and r[0] is not None
-    c.close()
+    """Run the bench for each type, one after the other, on the same nodes. Write bench.txt and bench.json, also when
+    a node is not ready or the harness has an internal error."""
     bc = {'nodes': a.nodes, 'clients': a.clients, 'keys': a.keys, 'fields': a.fields, 'pipeline': a.pipeline,
           'node_rate': a.node_rate, 'cmd_timeout_ms': a.cmd_timeout_ms, 'vis_sample': a.vis_sample,
           'vis_timeout': a.vis_timeout, 'vis_poll_ms': a.vis_poll_ms, 'seed': a.seed, 'mix': a.mix_table,
           'unique': a.unique}
     TBitfield.width = 8 if a.unique else 16
-    slow = []
-    thr = None
-    for nn in a.slow_nodes_list:
-        i = cl.names.index(nn)
-        if a.slow_cpu is not None:
-            n = pin_node(cl.pids[i], a.slow_cpu)
-            slow.append('%s pinned to CPU %d (%d threads)' % (nn, a.slow_cpu, n))
-    if a.slow_duty:
-        thr = Throttle(cl, [cl.names.index(nn) for nn in a.slow_nodes_list], *a.slow_duty)
-        slow.append('%s duty cycle: run %d ms, stop %d ms (SIGSTOP/SIGCONT)' % (','.join(a.slow_nodes_list),
-                                                                                *a.slow_duty))
-        thr.start()
-    B = {'run_dir': run_dir, 'git_sha': S.get('git_sha'), 'slow': '; '.join(slow), 'rows': []}
-    t_bench = time.time()
-    sstop = threading.Event()
-    sampler = Sampler(cl, os.path.join(run_dir, 'samples.jsonl'), sstop, 1.0,
-                      ('multimaster', 'replication', 'memory', 'cpu', 'stats'))
-    sampler.start()
+    B = {'run_dir': run_dir, 'git_sha': S.get('git_sha'), 'slow': '', 'rows': []}
     B['config'] = dict(cfg, ops=a.ops, keys=a.keys, fields=a.fields, clients=a.clients, pipeline=a.pipeline,
                        node_rate=a.node_rate, cmd_timeout_ms=a.cmd_timeout_ms, vis_sample=a.vis_sample,
                        vis_poll_ms=a.vis_poll_ms, vis_timeout=a.vis_timeout, converge_timeout=a.converge_timeout,
                        max_local_p99_ms=a.max_local_p99_ms, max_local_max_ms=a.max_local_max_ms,
                        max_vis_p99_ms=a.max_vis_p99_ms, unique=a.unique,
                        max_converge_ms=a.max_converge_ms, types=a.types_list, mix=a.mix_table,
-                       slow_nodes=a.slow_nodes_list, slow_cpu=a.slow_cpu, slow_duty=a.slow_duty)
+                       slow_nodes=a.slow_nodes_list, slow_cpu=a.slow_cpu, slow_duty=a.slow_duty,
+                       node_wait=a.node_wait)
+    t_bench = time.time()
+    thr = None
+    sstop = threading.Event()
+    sampler = Sampler(cl, os.path.join(run_dir, 'samples.jsonl'), sstop, 1.0,
+                      ('multimaster', 'replication', 'memory', 'cpu', 'stats'))
     try:
-        for ti, t in enumerate(a.types_list):
-            T = BENCH_TYPES[t]
-            if T.need and not avail.get(t):
-                B['rows'].append({'type': t, 'status': 'SKIP', 'mix': bc['mix'][t],
-                                  'why': ['the server has no %s command' % T.need]})
-                plog('bench %s: SKIP (no %s)' % (t, T.need))
-                continue
-            bc['type_index'] = ti
-            sampler.label = t
-            settle = None
-            prev = [r for r in B['rows'] if r.get('status') != 'SKIP']
-            if prev and prev[-1]['converge_ms'] is None:
-                plog('bench %s: the last type did not converge; wait until all nodes have the same data' % t)
-                t0 = time.time()
-                ok, _, _ = wait_converge(cl, a.converge_timeout)
-                settle = {'after': prev[-1]['type'], 'ok': ok, 'seconds': round(time.time() - t0, 1)}
-            plog('bench %s: start (%d writes on each of %d nodes, mix %s)' % (t, a.ops, a.nodes, mix_text(bc['mix'][t])))
-            r = bench_type(a, cl, bc, T)
-            r['settle'] = settle
-            B['rows'].append(r)
-            plog('bench %s: %s ok=%d err=%d local p50/p99 %s/%s vis p50/p99 %s/%s timeouts %s converge %s '
-                 'integrity %s%s' % (t, r['status'], r['ok'], r['err'], fms(r['local_p50']), fms(r['local_p99']),
-                                     fms(r['vis_p50']), fms(r['vis_p99']), r['timeouts'],
-                                     fms(r['converge_ms']) if r['converge_ms'] is not None else '-', r['integrity'],
-                                     ' (%s)' % '; '.join(r['why']) if r['why'] else ''))
+        avail = {}
+        c = cl.link_to(0, 'bench start')
+        try:
+            for t, T in BENCH_TYPES.items():
+                if T.need:
+                    r = c.cmd('COMMAND', 'INFO', T.need)
+                    avail[t] = isinstance(r, list) and bool(r) and r[0] is not None
+        finally:
+            c.close()
+        slow = []
+        for nn in a.slow_nodes_list:
+            i = cl.names.index(nn)
+            if a.slow_cpu is not None:
+                n = pin_node(cl.pids[i], a.slow_cpu)
+                slow.append('%s pinned to CPU %d (%d threads)' % (nn, a.slow_cpu, n))
+        if a.slow_duty:
+            thr = Throttle(cl, [cl.names.index(nn) for nn in a.slow_nodes_list], *a.slow_duty)
+            slow.append('%s duty cycle: run %d ms, stop %d ms (SIGSTOP/SIGCONT)' % (','.join(a.slow_nodes_list),
+                                                                                    *a.slow_duty))
+            thr.start()
+        B['slow'] = '; '.join(slow)
+        sampler.start()
+        bench_types(a, cl, bc, B, avail, sampler)
+    except NodeFail as e:
+        plog('bench: %s' % e)
+    except Exception as e:
+        B['harness_error'] = harness_error(run_dir, e)
     finally:
         sstop.set()
-        sampler.join(30)
+        if sampler.is_alive():
+            sampler.join(30)
         if thr:
             thr.stop()
             B['throttle_cycles'] = thr.cycles
-    ok, first, last = wait_converge(cl, 60)
+    for t in a.types_list:
+        if t not in [r['type'] for r in B['rows']]:
+            B['rows'].append(not_run_row(cl, t, bc, B))
+    ok, first, last = wait_converge(cl, 60, what='bench final digest wait')
     B['final'] = {'ok': ok, 'last': last,
                   'msg': ('DEBUG DIGEST and mm_digest equal on all nodes (3 polls in a row)' if ok else
                           'DEBUG DIGEST or mm_digest NOT equal on all nodes after 60 s: %s' % last)}
@@ -4007,6 +4323,11 @@ def run_bench(a, cl, cfg, S, run_dir):
         '; WATCHDOG before the load (setup, not counted): %s' % early if early else '') + (
         '; WATCHDOG of a throttled node (SIGSTOP, not counted): %s' % stops if stops else '')
     fail = [r['type'] for r in B['rows'] if r['status'] == 'FAIL']
+    B['nodes_msg'] = not_ready_text(cl)
+    if B['nodes_msg']:
+        fail.insert(0, 'nodes')
+    if B.get('harness_error'):
+        fail.insert(0, 'harness')
     if not ok:
         fail.append('dataset digest')
     if bad:
@@ -4019,7 +4340,73 @@ def run_bench(a, cl, cfg, S, run_dir):
         json.dump(B, f, indent=1, default=str)
     print(txt)
     plog('bench verdict %s (%s)' % (B['verdict'], os.path.basename(run_dir)))
+    if B.get('harness_error'):
+        return 3
     return 1 if fail else 0
+
+
+def not_run_row(cl, t, bc, B):
+    """Return the table row of a type that the bench did not run."""
+    if cl.lost:
+        why = 'not run: %s' % not_ready_text(cl)
+    elif B.get('harness_error'):
+        why = 'no result: harness error'
+    else:
+        why = 'no result'
+    return {'type': t, 'status': 'FAIL', 'not_run': True, 'mix': bc['mix'][t], 'why': [why]}
+
+
+def bench_types(a, cl, bc, B, avail, sampler):
+    """Run the bench of each type and add its row to B. After a lost node, the other types do not run."""
+    for ti, t in enumerate(a.types_list):
+        T = BENCH_TYPES[t]
+        if T.need and not avail.get(t):
+            B['rows'].append({'type': t, 'status': 'SKIP', 'mix': bc['mix'][t],
+                              'why': ['the server has no %s command' % T.need]})
+            plog('bench %s: SKIP (no %s)' % (t, T.need))
+            continue
+        if cl.lost:
+            B['rows'].append(not_run_row(cl, t, bc, B))
+            plog('bench %s: not run, %s' % (t, not_ready_text(cl)))
+            continue
+        bc['type_index'] = ti
+        sampler.label = t
+        settle = None
+        prev = [r for r in B['rows'] if r.get('status') != 'SKIP' and not r.get('not_run')]
+        if prev and prev[-1]['converge_ms'] is None:
+            plog('bench %s: the last type did not converge; wait until all nodes have the same data' % t)
+            t0 = time.time()
+            ok, _, _ = wait_converge(cl, a.converge_timeout, what='bench %s settle wait' % t)
+            settle = {'after': prev[-1]['type'], 'ok': ok, 'seconds': round(time.time() - t0, 1)}
+            if cl.lost:
+                B['rows'].append(not_run_row(cl, t, bc, B))
+                continue
+        plog('bench %s: start (%d writes on each of %d nodes, mix %s)' % (t, a.ops, a.nodes, mix_text(bc['mix'][t])))
+        r = bench_type(a, cl, bc, T)
+        r['settle'] = settle
+        B['rows'].append(r)
+        plog('bench %s: %s ok=%d err=%d local p50/p99 %s/%s vis p50/p99 %s/%s timeouts %s converge %s '
+             'integrity %s%s' % (t, r['status'], r['ok'], r['err'], fms(r['local_p50']), fms(r['local_p99']),
+                                 fms(r['vis_p50']), fms(r['vis_p99']), r['timeouts'],
+                                 fms(r['converge_ms']) if r['converge_ms'] is not None else '-', r['integrity'],
+                                 ' (%s)' % '; '.join(r['why']) if r['why'] else ''))
+
+
+def harness_error(run_dir, e):
+    """Write the traceback of an internal error of the harness to harness-error.txt, log one line, stop the child
+    processes of the load (they can wait for a message that does not come), and return the text for the report."""
+    path = os.path.join(run_dir, 'harness-error.txt')
+    try:
+        with open(path, 'a') as f:
+            f.write(traceback.format_exc() + '\n')
+    except OSError:
+        pass
+    for p in mp.active_children():
+        p.terminate()
+    msg = 'internal error of mmtorture: %s: %s (traceback in %s)' % (type(e).__name__, fmt(e, 200), path)
+    plog('HARNESS ERROR %s' % msg)
+    return msg
+
 
 def parse_args(argv):
     p = argparse.ArgumentParser(description='Valkey multi-master torture harness')
@@ -4042,6 +4429,9 @@ def parse_args(argv):
     p.add_argument('--only', default='', help='comma list of chaos write commands to run (isolation). MULTI and EVAL are toggles')
     p.add_argument('--hll-tol', type=float, default=0.02)
     p.add_argument('--converge-timeout', type=int, default=120)
+    p.add_argument('--node-wait', type=int, default=300,
+                   help='seconds that a check waits for a node that answers LOADING or BUSY, gives no reply, or '
+                        'closes the connection. After this time the node is lost and the run fails.')
     p.add_argument('--faults', action='store_true')
     p.add_argument('--fault-interval', type=float, default=15.0)
     p.add_argument('--fault-kinds', default='kill,link,sleep,bgsave',
@@ -4083,6 +4473,8 @@ def parse_args(argv):
         a.nodes = 2 if a.topology == 'pair' else 3
     if a.seed is None:
         a.seed = int(time.time()) % 100000
+    if a.node_wait < 1:
+        p.error('--node-wait must be 1 or more')
     bad = set(a.fault_kinds.split(',')) - {'kill', 'link', 'sleep', 'bgsave', 'fullsync'}
     if bad:
         p.error('unknown fault kinds: %s' % ','.join(sorted(bad)))
@@ -4160,7 +4552,7 @@ def main(argv=None):
     cfg = {'topology': a.topology, 'nodes': a.nodes, 'duration': a.duration, 'workers': a.workers, 'depth': a.depth,
            'rate': a.rate, 'model_ratio': a.model_ratio, 'model_keys': a.model_keys, 'chaos_keys': a.chaos_keys,
            'chaos_ttl': a.chaos_ttl, 'slow_ms': a.slow_ms, 'seed': a.seed, 'faults': a.faults, 'src': a.src, 'hll_reads': a.hll_reads, 'only': a.only,
-           'prefill_mb': a.prefill_mb, 'fault_kinds': a.fault_kinds}
+           'prefill_mb': a.prefill_mb, 'fault_kinds': a.fault_kinds, 'node_wait': a.node_wait}
     with open(os.path.join(run_dir, 'config.json'), 'w') as f:
         json.dump(cfg, f, indent=1)
     plog('start run %s topology=%s nodes=%d duration=%ds faults=%s seed=%d' % (os.path.basename(run_dir), a.topology,
@@ -4196,16 +4588,69 @@ def main(argv=None):
         plog('nodes up and mm ready (ports %s)' % cl.ports)
         if a.bench:
             return run_bench(a, cl, cfg, S, run_dir)
-        S['functions_replicated_at_start'] = load_functions(cl, cfg)
-        if a.prefill_mb:
-            prefill(cl, a)
-            ok, first, _ = wait_converge(cl, max(a.converge_timeout, 300))
-            plog('prefill convergence: %s' % ('%.1fs' % first if ok else 'NOT converged'))
-        return run_load_and_checks(a, cl, cfg, S, run_dir)
+        try:
+            S['functions_replicated_at_start'] = load_functions(cl, cfg)
+            if a.prefill_mb:
+                prefill(cl, a)
+                ok, first, last = wait_converge(cl, max(a.converge_timeout, 300), what='prefill convergence wait')
+                plog('prefill convergence: %s' % ('%.1fs' % first if ok else 'NOT converged'))
+            if cl.lost:
+                raise NodeFail(*sorted(cl.lost.items())[0])
+            return run_load_and_checks(a, cl, cfg, S, run_dir)
+        except NodeFail as e:
+            S['checks']['nodes'] = {'status': 'FAIL', 'msg': '%s. No other check ran.' % (not_ready_text(cl) or e)}
+            return early_verdict(S, run_dir, 'nodes', 1)
+        except Exception as e:
+            S['checks']['harness'] = {'status': 'FAIL', 'msg': harness_error(run_dir, e)}
+            return early_verdict(S, run_dir, 'harness', 3)
     finally:
         if not a.keep:
             cl.stop_all()
             plog('nodes stopped')
+
+
+def wait_faults(faults, limit):
+    """Wait until the fault thread ends its last fault, at most limit seconds, so that no fault changes a node during
+    the checks."""
+    t = time.time()
+    while faults.is_alive() and time.time() - t < limit:
+        faults.join(15)
+        if faults.is_alive():
+            plog('wait for the last fault to end (%.0f s of %d s)' % (time.time() - t, limit))
+    if faults.is_alive():
+        plog('the last fault did not end in %d s. The checks start now.' % limit)
+
+
+def final_dataset(cl):
+    """Return DBSIZE, used memory and the key count of each database of each node."""
+    fin = {}
+    for i, nn in enumerate(cl.names):
+        c = cl.link_to(i, 'final dataset read')
+        try:
+            r = c.pipe([['DBSIZE'], ['INFO', 'memory'], ['INFO', 'keyspace']])
+            fin[nn] = {'dbsize': r[0], 'used_memory_human': parse_info(r[1]).get('used_memory_human'),
+                       'keyspace': {k: v.split(',')[0] for k, v in parse_info(r[2]).items()}}
+        except NodeFail as e:
+            fin[nn] = {'error': e.reason}
+        finally:
+            c.close()
+    return fin
+
+
+def early_verdict(S, run_dir, what, code):
+    """Write summary.txt and summary.json of a run that stopped before the end of its checks."""
+    S['verdict'] = 'FAIL (%s)' % (', '.join(k for k, v in S['checks'].items() if v['status'] == 'FAIL') or what)
+    L = ['mmtorture summary  %s' % run_dir, 'build: %s' % S.get('git_sha'), 'RESULT: %s' % S['verdict'], '']
+    for name, c in S['checks'].items():
+        L.append('  [%-4s] %-14s %s' % (c['status'], name, c['msg']))
+    txt = '\n'.join(L) + '\n'
+    with open(os.path.join(run_dir, 'summary.txt'), 'w') as f:
+        f.write(txt)
+    with open(os.path.join(run_dir, 'summary.json'), 'w') as f:
+        json.dump(S, f, indent=1, default=str)
+    print(txt)
+    plog('verdict %s (%s)' % (S['verdict'], os.path.basename(run_dir)))
+    return code
 
 
 def run_load_and_checks(a, cl, cfg, S, run_dir):
@@ -4246,9 +4691,8 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
             plog('worker process of node %s sent no result' % cl.names[i])
     for pr in procs:
         pr.join(10)
-    t_load_end = time.time()
     if faults:
-        faults.join(90)
+        wait_faults(faults, max(300, a.node_wait))
     flog = faults.log if faults else []
     pstop.set()
     for p in probers:
@@ -4261,17 +4705,20 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
     conv_msg = 'NOT converged after %ds' % a.converge_timeout
     if ok:
         conv_msg = 'converged: first equal poll %.1fs after the wait began, 3 stable polls' % first
+    elif not_ready_text(cl, last):
+        conv_msg += ' (%s)' % not_ready_text(cl, last)
     S['convergence'] = {'ok': ok, 'seconds': first, 'msg': conv_msg, 'last': last}
     plog('convergence: %s' % conv_msg)
     if not ok:
         dc = {}
         for i, nn in enumerate(cl.names):
+            c = cl.link_to(i, 'DEBUG MM-DIGEST-CHECK')
             try:
-                c = cl.conn(i, 120)
                 dc[nn] = fmt(c.cmd('DEBUG', 'MM-DIGEST-CHECK'), 300)
+            except NodeFail as e:
+                dc[nn] = 'not done: %s' % e.reason
+            finally:
                 c.close()
-            except (OSError, ConnectionError) as e:
-                dc[nn] = 'error %s' % e
         S['convergence']['mm_digest_check'] = dc
         plog('DEBUG MM-DIGEST-CHECK: %s' % dc)
 
@@ -4280,24 +4727,26 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
     for nn, r in results.items():
         model.merge(r['model'])
         calls.update(r['calls'])
-    diff = check_diff(cl, a)
-    plog('key diff done: %d keys, %d differ' % (diff['total_keys'], diff['diff_count']))
+    try:
+        diff = check_diff(cl, a)
+        plog('key diff done: %d keys, %d differ' % (diff['total_keys'], diff['diff_count']))
+    except NodeFail as e:
+        diff = empty_diff(str(e))
+        plog('key diff not done: %s' % e)
     S['diff'] = diff
-    fok, flibs = check_functions(cl)
+    try:
+        fok, flibs = check_functions(cl)
+        plog('function check: %s' % ('equal' if fok else 'DIFFERENT %s' % flibs))
+    except NodeFail as e:
+        fok, flibs = None, str(e)
+        plog('function check not done: %s' % e)
     S['functions'] = {'ok': fok, 'libs': flibs}
-    plog('function check: %s' % ('equal' if fok else 'DIFFERENT %s' % flibs))
-    mism, _ = check_model(cl, model, a, kill_used)
+    mism, mprobs = check_model(cl, model, a)
     hard = [m for m in mism if m['hard']]
-    plog('model check done: %d mismatches (%d hard)' % (len(mism), len(hard)))
-    S['model'] = {'mismatches': mism, 'keys': {'num': len(model.num), 'sets': len(model.sets)}}
-
-    fin = {}
-    for i, nn in enumerate(cl.names):
-        c = cl.conn(i, 30)
-        fin[nn] = {'dbsize': c.cmd('DBSIZE'), 'used_memory_human': parse_info(c.cmd('INFO', 'memory')).get('used_memory_human'),
-                   'keyspace': {k: v.split(',')[0] for k, v in parse_info(c.cmd('INFO', 'keyspace')).items()}}
-        c.close()
-    S['final'] = fin
+    plog('model check done: %d mismatches (%d hard), %d keys or nodes not checked' % (len(mism), len(hard),
+                                                                                      len(mprobs)))
+    S['model'] = {'mismatches': mism, 'not_checked': mprobs, 'keys': {'num': len(model.num), 'sets': len(model.sets)}}
+    S['final'] = final_dataset(cl)
     logs = check_logs(cl, flog)
     S['logs'] = logs
 
@@ -4343,8 +4792,12 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
                            'probe_error_samples': [(now_str(t), m) for t, m in p.errors[:5]]}
 
     chk = S['checks']
+    chk['nodes'] = {'status': 'FAIL' if cl.lost else 'PASS',
+                    'msg': not_ready_text(cl) if cl.lost else 'all nodes answered the checks (--node-wait %d s)' % a.node_wait}
     chk['convergence'] = {'status': 'PASS' if ok else 'FAIL', 'msg': conv_msg}
-    if not hard and not mism:
+    if mprobs:
+        chk['model'] = {'status': 'FAIL', 'msg': '%d keys or nodes not checked, e.g. %s' % (len(mprobs), mprobs[0])}
+    elif not hard and not mism:
         chk['model'] = {'status': 'PASS', 'msg': 'all model keys match on all nodes'}
     elif not hard:
         chk['model'] = {'status': 'WARN', 'msg': '%d soft mismatches (HLL tolerance only)' % len(mism)}
@@ -4352,10 +4805,15 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
         chk['model'] = {'status': 'WARN', 'msg': '%d mismatches with kill -9 faults (acked writes not yet replicated can be lost)' % len(hard)}
     else:
         chk['model'] = {'status': 'FAIL', 'msg': '%d mismatches' % len(hard)}
-    chk['key-diff'] = {'status': 'PASS' if diff['diff_count'] == 0 else 'FAIL',
-                       'msg': '%d keys compared, %d differ, %d only on some nodes' % (diff['total_keys'], diff['diff_count'], diff['only_on_some_nodes'])}
+    if diff.get('error'):
+        chk['key-diff'] = {'status': 'FAIL', 'msg': 'not done: %s' % diff['error']}
+    else:
+        chk['key-diff'] = {'status': 'PASS' if diff['diff_count'] == 0 else 'FAIL',
+                           'msg': '%d keys compared, %d differ, %d only on some nodes' % (
+                               diff['total_keys'], diff['diff_count'], diff['only_on_some_nodes'])}
     chk['functions'] = {'status': 'PASS' if fok else 'FAIL',
-                        'msg': 'same libraries on all nodes: %s' % flibs if fok else 'libraries differ: %s' % flibs}
+                        'msg': 'same libraries on all nodes: %s' % flibs if fok else
+                        'not done: %s' % flibs if fok is None else 'libraries differ: %s' % flibs}
     bad = {nn: {p: c for p, c in v['counts'].items() if c} for nn, v in logs.items() if 'counts' in v}
     bad = {k: v for k, v in bad.items() if v}
     chk['logs'] = {'status': 'PASS' if not bad else 'FAIL', 'msg': 'clean' if not bad else 'suspect lines: %s' % bad}
