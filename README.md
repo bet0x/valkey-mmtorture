@@ -89,7 +89,7 @@ To also append the progress lines to a file, set `MMTORTURE_LOG=/path/to/file`.
 | `--hll-reads` | off | Also send `PFCOUNT` to chaos HyperLogLog keys |
 | `--seed N` | time | Seed of the random generator |
 | `--server-args "..."` | none | More `valkey-server` arguments for each node |
-| `--out DIR` | `runs/` | Output directory |
+| `--out DIR` | `runs/` | Output directory. A relative path is relative to the current directory. |
 | `--keep` | off | Do not stop the nodes at the end |
 
 ### Select commands
@@ -218,9 +218,14 @@ as a fault error. A node that restarts has no data and no functions until its fu
 5. **Functions.** All nodes must have the same libraries and code (`FUNCTION LIST WITHCODE`) in 30 seconds.
 6. **Logs.** The harness counts the lines with `WATCHDOG`, `crashed`, `Assertion`, `panic`, `MASTER aborted`,
    `Unexpected`, `divergence` or `digests are different` in the log of each node. To find event loop stalls, each node starts with
-   `--watchdog-period 1000`. A `WATCHDOG` line during a fault on that node does not count. A `WATCHDOG` line with `rdbLoad` in its stack
-   trace is a blocking RDB load of a full sync. The load serves events, but it does not reset the watchdog timer. The
-   harness counts these lines apart and does not fail the run for them. The probes find a real stall.
+   `--watchdog-period 1000`. A `WATCHDOG` line during a fault on that node does not count. The harness reads the
+   stack of the main thread in the trace after a `WATCHDOG` line:
+   - With `rdbLoad`, the line is a blocking RDB load of a full sync. The load serves events, but it does not reset the
+     watchdog timer. The harness counts these lines apart and does not fail the run for them. The probes find a real
+     stall.
+   - With `computeDatasetDigest`, the line is the `DEBUG DIGEST` that the harness sends at the end. The harness
+     counts these lines apart and does not fail the run for them.
+   - Any other `WATCHDOG` line fails the run, also a stall in the merge after the RDB load.
 7. **Errors.** See [Errors](#errors).
 
 The key diff runs before the model check, because the `PFCOUNT` of the model check writes the HyperLogLog cache.

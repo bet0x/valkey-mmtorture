@@ -2099,10 +2099,28 @@ SIG_RE = re.compile(r'signal-handler \((\d+)\)')
 TS_RE = re.compile(r'(\d{1,2} \w{3} \d{4} \d\d:\d\d:\d\d)')
 
 
+def main_thread_stack(lines, start):
+    """Return the EIP part and the main thread part of the stack trace after a WATCHDOG line, as one string. The main
+    thread header ends with ' *'. Each part ends at an empty line. The search stops at STACK TRACE DONE."""
+    out = []
+    inside = False
+    for ln in lines[start:start + 600]:
+        if 'STACK TRACE DONE' in ln:
+            break
+        if ln.startswith('EIP:') or re.match(r'^\d+ .*\*$', ln):
+            inside = True
+        elif not ln.strip():
+            inside = False
+        if inside:
+            out.append(ln)
+    return '\n'.join(out)
+
+
 def check_logs(cl, faults):
     """Find suspect lines in the node logs. A WATCHDOG line in a DEBUG SLEEP or kill window of that node is explained.
-    A WATCHDOG line with rdbLoad in its stack trace is a blocking RDB load (a full sync): the load serves events, but
-    it does not reset the watchdog timer. It is counted apart, and the probes check the real stall."""
+    A WATCHDOG line with rdbLoad in the main thread stack is a blocking RDB load (a full sync): the load serves events,
+    but it does not reset the watchdog timer. It is counted apart, and the probes check the real stall. A WATCHDOG
+    line with computeDatasetDigest in the main thread stack is the DEBUG DIGEST of the harness, and it is explained."""
     res = {}
     for i, nn in enumerate(cl.names):
         path = os.path.join(cl.dirs[i], 'log')
@@ -2110,6 +2128,7 @@ def check_logs(cl, faults):
         first = {p: [] for p in LOG_PATTERNS}
         explained = 0
         in_load = 0
+        own_digest = 0
         wins = [(f['t'] - 2, f['end'] + 4) for f in faults if f['node'] == nn and stall_fault(f)]
         try:
             with open(path, errors='replace') as f:
@@ -2133,13 +2152,19 @@ def check_logs(cl, faults):
                     if p == 'WATCHDOG' and lastts and any(a <= lastts <= b for a, b in wins):
                         explained += 1
                         continue
-                    if p == 'WATCHDOG' and any('rdbLoad' in x for x in lines[li:li + 60]):
-                        in_load += 1
-                        continue
+                    if p == 'WATCHDOG':
+                        main = main_thread_stack(lines, li)
+                        if 'rdbLoad' in main:
+                            in_load += 1
+                            continue
+                        if 'computeDatasetDigest' in main:
+                            own_digest += 1
+                            continue
                     cnt[p] += 1
                     if len(first[p]) < 3:
                         first[p].append(ln[:300])
         res[nn] = {'counts': cnt, 'first': first, 'watchdog_explained_by_fault': explained, 'watchdog_in_rdb_load': in_load,
+                   'watchdog_in_harness_digest': own_digest,
                    'lines': len(lines)}
     return res
 
@@ -2228,8 +2253,9 @@ def render_text(S):
     L.append('Logs')
     for nn, v in S['logs'].items():
         if 'counts' in v:
-            L.append('  %s: %s (watchdog explained by fault: %d, in an RDB load: %d)' % (
-                nn, v['counts'], v['watchdog_explained_by_fault'], v['watchdog_in_rdb_load']))
+            L.append('  %s: %s (watchdog explained by fault: %d, in an RDB load: %d, in a harness DEBUG DIGEST: %d)' % (
+                nn, v['counts'], v['watchdog_explained_by_fault'], v['watchdog_in_rdb_load'],
+                v['watchdog_in_harness_digest']))
             for p, ls in v['first'].items():
                 for ln in ls:
                     L.append('      [%s] %s' % (p, ln))
@@ -2304,7 +2330,7 @@ def main(argv=None):
     global FAULTS_ON
     FAULTS_ON = a.faults
     stamp = time.strftime('%Y%m%d-%H%M%S')
-    run_dir = os.path.join(a.out, '%s-%s' % (stamp, a.topology))
+    run_dir = os.path.join(os.path.abspath(a.out), '%s-%s' % (stamp, a.topology))
     os.makedirs(os.path.join(run_dir, 'nodes'), exist_ok=True)
     cl = Cluster(a, run_dir)
     for i in range(a.nodes):
