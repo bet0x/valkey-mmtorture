@@ -1607,9 +1607,12 @@ class Faults(threading.Thread):
         elif kind == 'fullsync':
             self.fullsync(i, f)
 
-    def sync_full(self):
+    def sync_full(self, skip):
+        """Return the sum of sync_full (full syncs that a node served) of all nodes except node skip."""
         n = 0
         for j in range(self.cl.a.nodes):
+            if j == skip:
+                continue
             try:
                 c = self.cl.conn(j, 10)
                 n += int(parse_info(c.cmd('INFO', 'stats')).get('sync_full', 0))
@@ -1619,13 +1622,14 @@ class Faults(threading.Thread):
         return n
 
     def fullsync(self, i, f):
-        """Force a full sync of node i. 'wipe': kill -9, remove the data files (not mm-node.local), start, link.
+        """Force a full sync of node i. 'wipe': kill -9, remove the data files (not the log, mm-node.local and
+        repl-masters.local), start, link.
         'relink': REPLICAOF REMOVE and ADD of the upstream of the primary link (master_port in INFO replication); the
         node keeps its data, so the full sync merges."""
         cl = self.cl
         adds = [cm for cm in cl.topo[i] if len(cm) == 4 and cm[1] == 'ADD']
         mode = 'wipe' if not adds or self.r.random() < 0.5 else 'relink'
-        before = self.sync_full()
+        before = self.sync_full(i)
         if mode == 'wipe':
             f['killed'] = True
             os.kill(cl.pids[i], signal.SIGKILL)
@@ -1634,7 +1638,7 @@ class Faults(threading.Thread):
                 time.sleep(0.05)
             gone = []
             for fn in os.listdir(cl.dirs[i]):
-                if fn in ('log', 'mm-node.local'):
+                if fn in ('log', 'mm-node.local', 'repl-masters.local'):
                     continue
                 path = os.path.join(cl.dirs[i], fn)
                 if os.path.isdir(path):
@@ -1658,9 +1662,9 @@ class Faults(threading.Thread):
             ok, _ = cl.ready(i, 120)
             f['detail'] = 'relink %s:%s (REMOVE -> %s, ADD -> %s), ready=%s' % (cm[2], cm[3], r1, r2, ok)
         t = time.time()
-        while self.sync_full() <= before and time.time() - t < 60:
+        while self.sync_full(i) <= before and time.time() - t < 60:
             time.sleep(0.5)
-        f['detail'] += ', sync_full +%d' % (self.sync_full() - before)
+        f['detail'] += ', sync_full of the other nodes +%d' % (self.sync_full(i) - before)
 
 
 def fn_libs(c):
