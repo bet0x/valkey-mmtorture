@@ -215,7 +215,9 @@ as a fault error. A node that restarts has no data and no functions until its fu
 5. **Functions.** All nodes must have the same libraries and code (`FUNCTION LIST WITHCODE`) in 30 seconds.
 6. **Logs.** The harness counts the lines with `WATCHDOG`, `crashed`, `Assertion`, `panic`, `MASTER aborted`,
    `Unexpected`, `divergence` or `digests are different` in the log of each node. To find event loop stalls, each node starts with
-   `--watchdog-period 1000`. A `WATCHDOG` line during a fault on that node does not count.
+   `--watchdog-period 1000`. A `WATCHDOG` line during a fault on that node does not count. A `WATCHDOG` line with `rdbLoad` in its stack
+   trace is a blocking RDB load of a full sync. The load serves events, but it does not reset the watchdog timer. The
+   harness counts these lines apart and does not fail the run for them. The probes find a real stall.
 7. **Errors.** See [Errors](#errors).
 
 The key diff runs before the model check, because the `PFCOUNT` of the model check writes the HyperLogLog cache.
@@ -230,7 +232,7 @@ With `--faults`, the harness causes one fault every `--fault-interval` seconds d
 | `link` | `CLIENT KILL TYPE master` or `TYPE replica` on a node |
 | `sleep` | `DEBUG SLEEP 2` on a node |
 | `bgsave` | `BGSAVE` on a node |
-| `fullsync` | A full sync of a node, in one of two modes. `wipe`: `kill -9`, remove the data files of the node (not `mm-node.local`), then a start with the same port and links. `relink`: `REPLICAOF REMOVE` and `REPLICAOF ADD` of one upstream. The node keeps its data, so the full sync merges the data. The `tester` topology has no `ADD` links, so it uses only `wipe`. The fault waits up to 60 seconds until `sync_full` of the nodes increases. |
+| `fullsync` | A full sync of a node, in one of two modes. `wipe`: `kill -9`, remove the data files of the node (not `mm-node.local`), then a start with the same port and links. `relink`: `REPLICAOF REMOVE` and `REPLICAOF ADD` of the upstream of the primary link of the node (`master_port` in `INFO replication`). The node keeps its data, so the full sync merges the data. A `REMOVE` of another upstream only connects a forwarding link again, with no sync. The `tester` topology has no `ADD` links, so it uses only `wipe`. The fault waits up to 60 seconds until `sync_full` of the nodes increases. |
 
 `--prefill-mb N` writes about N MB before the load, split over all nodes. It sends strings of 1000 bytes (`MSET`) and
 hashes of 8 fields (`HSET`) in pipelines. The keys are `f:<node>:<n>` and `f:h:<node>:<n>`. The harness waits until the

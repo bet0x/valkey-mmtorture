@@ -1620,7 +1620,8 @@ class Faults(threading.Thread):
 
     def fullsync(self, i, f):
         """Force a full sync of node i. 'wipe': kill -9, remove the data files (not mm-node.local), start, link.
-        'relink': REPLICAOF REMOVE and ADD of one upstream; the node keeps its data, so the full sync merges."""
+        'relink': REPLICAOF REMOVE and ADD of the upstream of the primary link (master_port in INFO replication); the
+        node keeps its data, so the full sync merges."""
         cl = self.cl
         adds = [cm for cm in cl.topo[i] if len(cm) == 4 and cm[1] == 'ADD']
         mode = 'wipe' if not adds or self.r.random() < 0.5 else 'relink'
@@ -1646,8 +1647,10 @@ class Faults(threading.Thread):
             ok, _ = cl.ready(i, 120)
             f['detail'] = 'wipe (removed %s), restarted, ready=%s' % (','.join(sorted(gone)) or 'nothing', ok)
         else:
-            cm = self.r.choice(adds)
             c = cl.conn(i, 30)
+            rep = parse_info(c.cmd('INFO', 'replication'))
+            prim = [cm for cm in adds if str(cm[3]) == rep.get('master_port')]
+            cm = prim[0] if prim else self.r.choice(adds)
             r1 = c.cmd('REPLICAOF', 'REMOVE', cm[2], cm[3])
             time.sleep(0.5)
             r2 = c.cmd('REPLICAOF', 'ADD', cm[2], cm[3])
@@ -2092,13 +2095,16 @@ TS_RE = re.compile(r'(\d{1,2} \w{3} \d{4} \d\d:\d\d:\d\d)')
 
 
 def check_logs(cl, faults):
-    """Find suspect lines in the node logs. A WATCHDOG line in a DEBUG SLEEP or kill window of that node is explained."""
+    """Find suspect lines in the node logs. A WATCHDOG line in a DEBUG SLEEP or kill window of that node is explained.
+    A WATCHDOG line with rdbLoad in its stack trace is a blocking RDB load (a full sync): the load serves events, but
+    it does not reset the watchdog timer. It is counted apart, and the probes check the real stall."""
     res = {}
     for i, nn in enumerate(cl.names):
         path = os.path.join(cl.dirs[i], 'log')
         cnt = {p: 0 for p in LOG_PATTERNS}
         first = {p: [] for p in LOG_PATTERNS}
         explained = 0
+        in_load = 0
         wins = [(f['t'] - 2, f['end'] + 4) for f in faults if f['node'] == nn and stall_fault(f)]
         try:
             with open(path, errors='replace') as f:
@@ -2107,7 +2113,7 @@ def check_logs(cl, faults):
             res[nn] = {'error': 'no log'}
             continue
         lastts = None
-        for ln in lines:
+        for li, ln in enumerate(lines):
             m2 = SIG_RE.search(ln)
             if m2:
                 lastts = int(m2.group(1))
@@ -2122,10 +2128,14 @@ def check_logs(cl, faults):
                     if p == 'WATCHDOG' and lastts and any(a <= lastts <= b for a, b in wins):
                         explained += 1
                         continue
+                    if p == 'WATCHDOG' and any('rdbLoad' in x for x in lines[li:li + 60]):
+                        in_load += 1
+                        continue
                     cnt[p] += 1
                     if len(first[p]) < 3:
                         first[p].append(ln[:300])
-        res[nn] = {'counts': cnt, 'first': first, 'watchdog_explained_by_fault': explained, 'lines': len(lines)}
+        res[nn] = {'counts': cnt, 'first': first, 'watchdog_explained_by_fault': explained, 'watchdog_in_rdb_load': in_load,
+                   'lines': len(lines)}
     return res
 
 
@@ -2213,7 +2223,8 @@ def render_text(S):
     L.append('Logs')
     for nn, v in S['logs'].items():
         if 'counts' in v:
-            L.append('  %s: %s (watchdog explained by fault: %d)' % (nn, v['counts'], v['watchdog_explained_by_fault']))
+            L.append('  %s: %s (watchdog explained by fault: %d, in an RDB load: %d)' % (
+                nn, v['counts'], v['watchdog_explained_by_fault'], v['watchdog_in_rdb_load']))
             for p, ls in v['first'].items():
                 for ln in ls:
                     L.append('      [%s] %s' % (p, ln))
