@@ -90,6 +90,7 @@ To also append the progress lines to a file, set `MMTORTURE_LOG=/path/to/file`.
 | `--faults` | off | Cause faults during the load |
 | `--fault-interval S` | 15 | Seconds between two faults |
 | `--fault-kinds LIST` | `kill,link,sleep,bgsave` | The faults to use. `fullsync` is also available. |
+| `--kill-loss-window S` | 1.5 | Seconds before a `kill -9` in which the acked writes of the killed node can be lost. See [Checks](#checks). |
 | `--prefill-mb N` | 0 | Write about N MB to all nodes before the load. See [Faults](#faults). |
 | `--only LIST` | all | Send only these chaos write commands. `MULTI` and `EVAL` are toggles. See [Select commands](#select-commands). |
 | `--hll-reads` | off | Also send `PFCOUNT` to chaos HyperLogLog keys |
@@ -213,9 +214,14 @@ as a fault error. A node that restarts has no data and no functions until its fu
    longer than `--slow-ms` fails the run. A probe during a fault on that node does not count.
 2. **Convergence.** After the load stops, all nodes must show the same `mm_digest` and `DEBUG DIGEST` in 3 polls in a
    row, 1 second apart.
-3. **Model keys.** The harness compares the value on each node with the expected value. With `kill` faults this check
-   only warns. The nodes have no persistence, so a node that the harness kills loses the writes that it accepted but
-   did not send yet.
+3. **Model keys.** The harness compares the value on each node with the expected value. The nodes have no
+   persistence, so a node that the harness kills (`kill`, `fullsync` wipe) loses the writes that it accepted but did
+   not send yet. Each worker keeps the send time of its tokens (one mark each 2 ms). After a `kill -9` the check
+   warns only if each lost token is a token of the killed node, sent in the `--kill-loss-window` seconds before its
+   kill. It fails for a lost token of another node, an older token, or a token sent after the restart, and for a
+   duplicate or an element that no write added. The summary shows, for each kill, the number of lost tokens and how
+   long before the kill they were sent. The lost counts, hash fields and sorted set scores have no token: with a kill
+   they only warn.
 4. **Key diff.** The harness reads all keys of db 0 to 3 of all nodes with `SCAN`, and compares `TYPE` and
    `DEBUG DIGEST-VALUE`. It checks a key that differs up to 3 more times, because a key can expire between two reads.
    Then it writes the first 20 elements and the `PTTL` of the key on each node. A hash field with a TTL shows as
@@ -288,7 +294,9 @@ nodes converge, then starts the load. The key diff also compares these keys. Use
 a full sync of a large dataset. `DEBUG POPULATE` is not used, because it does not replicate.
 
 A `wipe` and a `kill` can lose writes that the node accepted but did not send. Thus with these faults the model check
-only warns.
+only warns, if the lost tokens are from the killed node and from the `--kill-loss-window` seconds before the kill
+(see [Checks](#checks)). With flow control (`mm-flow-max-lag`, 500 ms) the unsent writes of a node are at most some
+hundred milliseconds of its writes: s220 lost from 0 to about 0.1 s of writes of the killed node.
 
 Without `--rate`, a long run with faults can make a dataset of several GB. Then the full syncs after each `kill` take a
 long time. Use `--rate` to keep the dataset small.

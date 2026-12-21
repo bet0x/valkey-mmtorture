@@ -6,6 +6,7 @@ See README.md. It uses only the Python 3 standard library.
 """
 import argparse
 import array
+import bisect
 import collections
 import json
 import multiprocessing as mp
@@ -30,6 +31,9 @@ HOST = '127.0.0.1'
 FAULTS_ON = False
 WAIT_STEP = 5.0
 NOT_READY = ('LOADING', 'BUSY', 'MASTERDOWN', 'TRYAGAIN')
+TOKEN_MARK_S = 0.002
+TOKEN_RE = re.compile(r'^([a-z]+)\.(\d+)\.(\d+);?$')
+KILL_LOSS_KINDS = ('missing elements', 'counter', 'hash field', 'zset member', 'stream length')
 
 
 class RErr(str):
@@ -1243,6 +1247,8 @@ def run_worker(cfg, node, port, wid, end, stop, out):
     depth = cfg['depth']
     rate = cfg['rate']
     slow_s = cfg['slow_ms'] / 1000.0
+    mk_t = array.array('d')
+    mk_n = array.array('q')
     nxt = time.time()
     while time.time() < end and not stop.is_set():
         if conn is None:
@@ -1253,7 +1259,12 @@ def run_worker(cfg, node, port, wid, end, stop, out):
                 st.conn_err_msgs['connect: %s' % type(e).__name__] += 1
                 time.sleep(0.25)
                 continue
+        n0 = g.n
         ops = [g.op() for _ in range(depth)]
+        t_send = time.time()
+        if g.n > n0 and (not mk_t or t_send - mk_t[-1] >= TOKEN_MARK_S):
+            mk_t.append(t_send)
+            mk_n.append(n0)
         cmds = []
         for o in ops:
             if o.multi:
@@ -1333,7 +1344,7 @@ def run_worker(cfg, node, port, wid, end, stop, out):
                 nxt = time.time()
     if conn:
         conn.close()
-    out.append((st, model))
+    out.append((st, model, (g.tag, mk_t, mk_n)))
 
 
 def node_proc(cfg, node, port, end, stop, pipe):
@@ -1355,7 +1366,9 @@ def node_proc(cfg, node, port, end, stop, pipe):
     cem = collections.Counter()
     maybe = acked = 0
     model = Model()
-    for st, m in outs:
+    marks = {}
+    for st, m, (tag, mk_t, mk_n) in outs:
+        marks[tag] = (mk_t, mk_n)
         calls.update(st.calls)
         for k, v in st.errs.items():
             e = errs.setdefault(k, [0, v[1]])
@@ -1373,7 +1386,7 @@ def node_proc(cfg, node, port, end, stop, pipe):
         'calls': dict(calls), 'errs': errs, 'batches': n,
         'lat_p50': lat[n // 2] if n else 0, 'lat_p99': lat[int(n * 0.99)] if n else 0, 'lat_max': lat[-1] if n else 0,
         'slow': sorted(slow)[:500], 'conn_errors': ce, 'conn_err_msgs': dict(cem), 'maybe_ops': maybe,
-        'acked_model_ops': acked, 'model': model,
+        'acked_model_ops': acked, 'model': model, 'token_marks': marks,
     }
     pipe.send(res)
     pipe.close()
@@ -1753,6 +1766,7 @@ class Faults(threading.Thread):
     def do(self, kind, i, f):
         cl = self.cl
         if kind == 'kill':
+            f['kill_t'] = time.time()
             os.kill(cl.pids[i], signal.SIGKILL)
             t = time.time()
             while cl.alive(i) and time.time() - t < 5:
@@ -1806,6 +1820,7 @@ class Faults(threading.Thread):
         before = self.sync_full(i)
         if mode == 'wipe':
             f['killed'] = True
+            f['kill_t'] = time.time()
             os.kill(cl.pids[i], signal.SIGKILL)
             t = time.time()
             while cl.alive(i) and time.time() - t < 5:
@@ -2049,16 +2064,16 @@ def num_expected(m, key, field=''):
     return e[0], e[0] + e[2], e[0] + e[1]
 
 
-def check_model(cl, model, a):
+def check_model(cl, model, a, lost=None):
     """Compare each node with the expected values of the model keys. Return the mismatches, and the problems that stop
     the check of a key or a node: an error reply, a reply in a wrong form, or a node that is not ready (--node-wait).
-    The check continues with the next key or node."""
+    The check continues with the next key or node. The acked elements that a node does not have go into the set lost."""
     mism = []
     probs = []
     for i, nn in enumerate(cl.names):
         c = cl.link_to(i, 'model check')
         try:
-            check_model_node(c, nn, model, a, mism, probs)
+            check_model_node(c, nn, model, a, mism, probs, lost)
         except NodeFail as e:
             probs.append('node %s not checked: %s' % (nn, e.reason))
         finally:
@@ -2066,7 +2081,7 @@ def check_model(cl, model, a):
     return mism, probs
 
 
-def check_model_node(c, nn, model, a, mism, probs):
+def check_model_node(c, nn, model, a, mism, probs, lost=None):
     """Compare one node with the expected values of the model keys."""
 
     def add(key, kind, exp, got, delta='', hard=True):
@@ -2081,6 +2096,8 @@ def check_model_node(c, nn, model, a, mism, probs):
                 len(got_list) - len(gs))
         miss = acked - gs
         extra = gs - acked - maybe
+        if miss and lost is not None:
+            lost.update(miss)
         if miss:
             add(key, 'missing elements', '%d acked' % len(acked), '%d missing, e.g. %s' % (len(miss), sorted(miss)[:5]),
                 -len(miss))
@@ -2162,6 +2179,55 @@ def check_model_node(c, nn, model, a, mism, probs):
                 fn(key)
             except (ValueError, TypeError, IndexError, AttributeError) as e:
                 probs.append('node %s %s: %s' % (nn, key, fmt(e, 160)))
+
+
+def token_time(marks, tok):
+    """Return the node of a model token and the time of the pipeline that sent it, or None if the token is not a token
+    of a worker (a shared set member) or its worker sent no marks. A worker keeps one mark (send time, last token
+    before the pipeline) each TOKEN_MARK_S seconds: the pipeline of the token went at most TOKEN_MARK_S after the mark."""
+    m = TOKEN_RE.match(tok)
+    if m is None:
+        return None
+    mk = marks.get('%s.%s' % (m.group(1), m.group(2)))
+    if mk is None or not mk[1]:
+        return None
+    i = bisect.bisect_left(mk[1], int(m.group(3))) - 1
+    return m.group(1), mk[0][max(i, 0)]
+
+
+def explain_kill_losses(lost, marks, flog, window):
+    """Find out if each acked model token that a node does not have is a write that a kill -9 can lose: the killed node
+    accepted it in the window (seconds) before its kill and had not sent it yet. Without persistence such a write is
+    gone. A token of another node, or of the killed node from before the window or from after its restart, is a loss
+    that no kill -9 explains. Shared set members have no time: they count as not attributed."""
+    kills = collections.defaultdict(list)
+    for f in flog:
+        if f['kind'] == 'kill' or f.get('killed'):
+            kills[f['node']].append(f.get('kill_t', f['t']))
+    res = {'window_s': window, 'tokens': len(lost), 'explained': 0, 'unexplained': 0, 'unattributed': 0,
+           'unexplained_samples': [], 'per_kill': []}
+    per = {}
+    for tok in sorted(lost):
+        tt = token_time(marks, tok)
+        if tt is None:
+            res['unattributed'] += 1
+            continue
+        node, t = tt
+        hit = [k for k in kills.get(node, []) if k - window - TOKEN_MARK_S <= t <= k]
+        if not hit:
+            res['unexplained'] += 1
+            if len(res['unexplained_samples']) < 10:
+                res['unexplained_samples'].append('%s (sent %s)' % (tok, now_str(t)))
+            continue
+        res['explained'] += 1
+        e = per.setdefault((node, hit[0]), [0, 0.0, None])
+        e[0] += 1
+        e[1] = max(e[1], hit[0] - t)
+        e[2] = hit[0] - t if e[2] is None else min(e[2], hit[0] - t)
+    for (node, k), (n, oldest, newest) in sorted(per.items(), key=lambda x: x[0][1]):
+        res['per_kill'].append({'node': node, 'kill': now_str(k), 'tokens': n, 'oldest_s': round(oldest, 3),
+                                'newest_s': round(max(newest, 0.0), 3)})
+    return res
 
 
 def hash_items(c, key):
@@ -2542,6 +2608,15 @@ def render_text(S):
     for x in S['model'].get('not_checked', [])[:20]:
         L.append('Model check: not checked: %s' % x)
     L.append('Model mismatches: %d' % len(S['model']['mismatches']))
+    kl = S['model'].get('kill_losses')
+    if kl and kl['tokens']:
+        L.append('  lost acked tokens: %d (in the %.1f s before a kill -9 of their node: %d, not explained: %d, shared members: %d)' % (
+            kl['tokens'], kl['window_s'], kl['explained'], kl['unexplained'], kl['unattributed']))
+        for k in kl['per_kill']:
+            L.append('    kill -9 of %s at %s: %d tokens sent %.3f to %.3f s before it' % (
+                k['node'], k['kill'], k['tokens'], k['oldest_s'], k['newest_s']))
+        for x in kl['unexplained_samples']:
+            L.append('    not explained: %s' % x)
     for m in S['model']['mismatches'][:40]:
         L.append('  %s node %s [%s]%s expected=%s got=%s delta=%s' % (m['key'], m['node'], m['kind'],
                                                                       '' if m['hard'] else ' (soft)', m['expected'], m['got'], m['delta']))
@@ -4447,6 +4522,8 @@ def parse_args(argv):
     p.add_argument('--fault-interval', type=float, default=15.0)
     p.add_argument('--fault-kinds', default='kill,link,sleep,bgsave',
                    help='comma list of kill, link, sleep, bgsave, fullsync')
+    p.add_argument('--kill-loss-window', type=float, default=1.5,
+                   help='seconds before a kill -9 in which the acked writes of the killed node can be lost (not sent yet)')
     p.add_argument('--prefill-mb', type=int, default=0, help='write about this many MB before the load')
     p.add_argument('--seed', type=int, default=None)
     p.add_argument('--keep', action='store_true', help='leave the nodes running at the end')
@@ -4753,11 +4830,17 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
         fok, flibs = None, str(e)
         plog('function check not done: %s' % e)
     S['functions'] = {'ok': fok, 'libs': flibs}
-    mism, mprobs = check_model(cl, model, a)
+    lost = set()
+    mism, mprobs = check_model(cl, model, a, lost)
     hard = [m for m in mism if m['hard']]
     plog('model check done: %d mismatches (%d hard), %d keys or nodes not checked' % (len(mism), len(hard),
                                                                                       len(mprobs)))
-    S['model'] = {'mismatches': mism, 'not_checked': mprobs, 'keys': {'num': len(model.num), 'sets': len(model.sets)}}
+    marks = {}
+    for r in results.values():
+        marks.update(r.get('token_marks', {}))
+    kloss = explain_kill_losses(lost, marks, flog, a.kill_loss_window)
+    S['model'] = {'mismatches': mism, 'not_checked': mprobs, 'keys': {'num': len(model.num), 'sets': len(model.sets)},
+                  'kill_losses': kloss}
     S['final'] = final_dataset(cl)
     logs = check_logs(cl, flog, check_from=t_check)
     S['logs'] = logs
@@ -4814,7 +4897,18 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
     elif not hard:
         chk['model'] = {'status': 'WARN', 'msg': '%d soft mismatches (HLL tolerance only)' % len(mism)}
     elif kill_used:
-        chk['model'] = {'status': 'WARN', 'msg': '%d mismatches with kill -9 faults (acked writes not yet replicated can be lost)' % len(hard)}
+        other = [m for m in hard if m['kind'] not in KILL_LOSS_KINDS and not m['kind'].startswith('hll')]
+        if other:
+            chk['model'] = {'status': 'FAIL', 'msg': '%d mismatches that a kill -9 does not explain, e.g. %s %s on %s' % (
+                len(other), other[0]['key'], other[0]['kind'], other[0]['node'])}
+        elif kloss['unexplained']:
+            chk['model'] = {'status': 'FAIL', 'msg': '%d acked tokens lost that a kill -9 does not explain (not sent by the killed node in the %.1f s before its kill), e.g. %s' % (
+                kloss['unexplained'], kloss['window_s'], ', '.join(kloss['unexplained_samples'][:3]))}
+        else:
+            win = '; '.join('%d tokens of %s from %.3f to %.3f s before its kill -9 at %s' % (
+                k['tokens'], k['node'], k['oldest_s'], k['newest_s'], k['kill']) for k in kloss['per_kill'])
+            chk['model'] = {'status': 'WARN', 'msg': '%d mismatches with kill -9 faults: acked writes of a killed node that it had not sent yet (%s)' % (
+                len(hard), win or 'no lost token has a send time')}
     else:
         chk['model'] = {'status': 'FAIL', 'msg': '%d mismatches' % len(hard)}
     if diff.get('error'):
