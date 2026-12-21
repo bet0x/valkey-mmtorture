@@ -4869,6 +4869,10 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
 
     S['probes'] = {}
     unexplained_total = 0
+    with open(os.path.join(run_dir, 'probes.jsonl'), 'w') as pf:
+        for i, p in enumerate(probers):
+            for t, pi, qi in p.rows:
+                pf.write(json.dumps({'t': round(t, 3), 'node': cl.names[i], 'ping_ms': round(pi, 2), 'info_ms': round(qi, 2)}) + '\n')
     for i, p in enumerate(probers):
         nn = cl.names[i]
         wins = [(f['t'] - 1, f['end'] + 3) for f in flog if f['node'] == nn and stall_fault(f)]
