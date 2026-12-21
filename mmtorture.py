@@ -33,6 +33,7 @@ WAIT_STEP = 5.0
 NOT_READY = ('LOADING', 'BUSY', 'MASTERDOWN', 'TRYAGAIN')
 TOKEN_MARK_S = 0.002
 TOKEN_RE = re.compile(r'^([a-z]+)\.(\d+)\.(\d+);?$')
+STALL_S = 2
 KILL_LOSS_KINDS = ('missing elements', 'counter', 'hash field', 'zset member', 'stream length')
 
 
@@ -1783,10 +1784,7 @@ class Faults(threading.Thread):
             c.close()
             f['detail'] = 'CLIENT KILL TYPE %s -> %s' % (ty, r)
         elif kind == 'sleep':
-            c = cl.conn(i, 15)
-            r = c.cmd('DEBUG', 'SLEEP', 2)
-            c.close()
-            f['detail'] = 'DEBUG SLEEP 2 -> %s' % r
+            self.stall(i, f)
         elif kind == 'bgsave':
             c = cl.conn(i, 15)
             r = c.cmd('BGSAVE')
@@ -1794,6 +1792,25 @@ class Faults(threading.Thread):
             f['detail'] = 'BGSAVE -> %s' % r
         elif kind == 'fullsync':
             self.fullsync(i, f)
+
+    def stall(self, i, f):
+        """Stop node i for STALL_S seconds with DEBUG SLEEP. Each node runs with --watchdog-period 1000, and the SIGALRM
+        of the software watchdog ends the nanosleep of DEBUG SLEEP early (also in Valkey without multi-master): a
+        DEBUG SLEEP 2 stopped the node for about 1 s only. So one pipeline sets watchdog-period 0, sleeps, and sets the
+        old period again. The node reads the three commands at once and runs them without events between them. The
+        detail shows the measured stop time."""
+        c = self.cl.conn(i, STALL_S + 15)
+        try:
+            r = c.cmd('CONFIG', 'GET', 'watchdog-period')
+            wd = r[1] if isinstance(r, list) and len(r) == 2 else '1000'
+            t0 = time.monotonic()
+            r = c.pipe([['CONFIG', 'SET', 'watchdog-period', 0], ['DEBUG', 'SLEEP', STALL_S],
+                        ['CONFIG', 'SET', 'watchdog-period', wd]])
+            dt = time.monotonic() - t0
+        finally:
+            c.close()
+        f['detail'] = 'DEBUG SLEEP %d -> %s in %.2f s (watchdog-period 0 -> %s, back to %s -> %s)' % (
+            STALL_S, r[1], dt, r[0], wd, r[2])
 
     def sync_full(self, skip):
         """Return the sum of sync_full (full syncs that a node served) of all nodes except node skip."""

@@ -284,7 +284,7 @@ With `--faults`, the harness causes one fault every `--fault-interval` seconds d
 |---|---|
 | `kill` | `kill -9` of a node, then a start with the same port, directory and links |
 | `link` | `CLIENT KILL TYPE master` or `TYPE replica` on a node |
-| `sleep` | `DEBUG SLEEP 2` on a node |
+| `sleep` | `DEBUG SLEEP 2` on a node. The same pipeline sets `watchdog-period 0` before the sleep and the old period after it: the `SIGALRM` of the watchdog (`--watchdog-period 1000`) ends `DEBUG SLEEP` early, also in Valkey without multi-master, and the node stopped for about 1 s only. The fault detail shows the measured stop time. |
 | `bgsave` | `BGSAVE` on a node |
 | `fullsync` | A full sync of a node, in one of two modes. `wipe`: `kill -9`, remove the data files of the node (not the log, `mm-node.local` and `repl-masters.local`), then a start with the same port and links. `relink`: `REPLICAOF REMOVE` and `REPLICAOF ADD` of the upstream of the primary link of the node (`master_port` in `INFO replication`). The node keeps its data, so the full sync merges the data. A `REMOVE` of another upstream only connects a forwarding link again, with no sync. The `tester` topology has no `ADD` links, so it uses only `wipe`. The fault waits up to 60 seconds until the sum of `sync_full` of the other nodes increases. |
 
