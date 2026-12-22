@@ -1587,20 +1587,79 @@ class Cluster:
             return False
 
     def start_node(self, i):
+        """Start node i and wait until it answers PING with PONG. A node that does not accept connections yet, or
+        that answers LOADING while it loads its RDB or AOF, is starting: the wait continues for at most --node-wait
+        seconds. The wait fails at once when the process of the node stops, or when the harness cannot find the
+        process of the node 15 s after the start."""
         os.makedirs(self.dirs[i], exist_ok=True)
         p = subprocess.run(self.args(i), capture_output=True, text=True)
         if p.returncode != 0:
             raise RuntimeError('start %s failed: %s' % (self.names[i], p.stderr or p.stdout))
-        t = time.time()
-        while time.time() - t < 20:
-            if self.alive(i):
+        nn = self.names[i]
+        old = self.pids[i]
+        t = logged = time.time()
+        pid = 0
+        while True:
+            if not pid:
+                pid = self.find_pid(i, old)
+            state = self.start_state(i)
+            waited = time.time() - t
+            if state == 'up':
                 break
+            if pid and not self.pid_is_node(pid, i):
+                raise RuntimeError('node %s stopped %.1f s after its start (pid %d, last state: %s), see %s' % (
+                    nn, waited, pid, state, os.path.join(self.dirs[i], 'log')))
+            if not pid and waited >= 15:
+                raise RuntimeError('node %s has no valkey-server process %.1f s after its start (last state: %s), '
+                                   'see %s' % (nn, waited, state, os.path.join(self.dirs[i], 'log')))
+            if waited >= self.a.node_wait:
+                raise RuntimeError('node %s did not answer PING with PONG in %.0f s (--node-wait %d), last state: '
+                                   '%s' % (nn, waited, self.a.node_wait, state))
+            if time.time() - logged >= 15:
+                logged = time.time()
+                plog('start of node %s: %s after %.0f s. The wait continues, at most %d s (--node-wait).' % (
+                    nn, state, waited, self.a.node_wait))
             time.sleep(0.1)
-        else:
-            raise RuntimeError('node %s did not answer PING' % self.names[i])
-        c = self.conn(i)
-        self.pids[i] = int(parse_info(c.cmd('INFO', 'server'))['process_id'])
-        c.close()
+        self.pids[i] = pid or self.find_pid(i, old)
+        if time.time() - t >= 15:
+            plog('node %s answers PONG %.1f s after its start' % (nn, time.time() - t))
+
+    def start_state(self, i):
+        """Return the state of a starting node i: 'up' when it answers PING with PONG, 'loading' when it answers
+        LOADING, else a text that tells why there is no PONG."""
+        try:
+            c = self.conn(i, 3)
+        except OSError as e:
+            return 'no connection (%s)' % e
+        try:
+            r = c.cmd('PING')
+        except (OSError, ConnectionError) as e:
+            return 'no reply to PING (%s %s)' % (type(e).__name__, e)
+        finally:
+            c.close()
+        if r == 'PONG':
+            return 'up'
+        if isinstance(r, RErr) and r.startswith('LOADING'):
+            return 'loading'
+        return 'reply %r to PING' % (r,)
+
+    def pid_is_node(self, pid, i):
+        """Return True if process pid runs valkey-server with the title of node i (it contains :<port>)."""
+        try:
+            with open('/proc/%d/cmdline' % pid, 'rb') as f:
+                title = f.read()
+        except OSError:
+            return False
+        return b'valkey-server' in title and (b':%d' % self.ports[i]) in title
+
+    def find_pid(self, i, old=0):
+        """Return the pid of the valkey-server process of node i, from the process titles in /proc, or 0. The server
+        sets its title before it opens its port and before it loads its data. The pid old (a killed process of the
+        node that can still exit) does not count."""
+        for d in os.listdir('/proc'):
+            if d.isdigit() and int(d) != old and self.pid_is_node(int(d), i):
+                return int(d)
+        return 0
 
     def link(self, i):
         c = self.conn(i)
@@ -1650,12 +1709,7 @@ class Cluster:
         another process got later does not count."""
         if not self.pids[i]:
             return False
-        try:
-            with open('/proc/%d/cmdline' % self.pids[i], 'rb') as f:
-                title = f.read()
-        except OSError:
-            return False
-        return b'valkey-server' in title and (b':%d' % self.ports[i]) in title
+        return self.pid_is_node(self.pids[i], i)
 
 
 class Prober(threading.Thread):
@@ -4533,8 +4587,9 @@ def parse_args(argv):
     p.add_argument('--hll-tol', type=float, default=0.02)
     p.add_argument('--converge-timeout', type=int, default=120)
     p.add_argument('--node-wait', type=int, default=300,
-                   help='seconds that a check waits for a node that answers LOADING or BUSY, gives no reply, or '
-                        'closes the connection. After this time the node is lost and the run fails.')
+                   help='seconds that a check, or the start of a node, waits for a node that answers LOADING or '
+                        'BUSY, gives no reply, or closes the connection. After this time the node is lost and the run '
+                        'fails.')
     p.add_argument('--faults', action='store_true')
     p.add_argument('--fault-interval', type=float, default=15.0)
     p.add_argument('--fault-kinds', default='kill,link,sleep,bgsave',

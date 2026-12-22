@@ -86,7 +86,7 @@ To also append the progress lines to a file, set `MMTORTURE_LOG=/path/to/file`.
 | `--slow-ms MS` | 500 | A probe that takes longer than this fails the run |
 | `--hll-tol F` | 0.02 | Allowed error of `PFCOUNT` on model HyperLogLog keys |
 | `--converge-timeout S` | 120 | Seconds to wait for equal digests after the load. The time while a node is not ready does not count. |
-| `--node-wait S` | 300 | Seconds that a check waits for a node that is not ready. Then the run fails. See [Nodes that are not ready](#nodes-that-are-not-ready). |
+| `--node-wait S` | 300 | Seconds that a check, or the start of a node, waits for a node that is not ready. Then the run fails. See [Nodes that are not ready](#nodes-that-are-not-ready). |
 | `--faults` | off | Cause faults during the load |
 | `--fault-interval S` | 15 | Seconds between two faults |
 | `--fault-kinds LIST` | `kill,link,sleep,bgsave` | The faults to use. `fullsync` is also available. |
@@ -275,6 +275,13 @@ After `--node-wait` seconds, the node is lost:
 
 A reply that is an error, but not one of the replies above (for example `WRONGTYPE` on a model key), fails the
 check of that key. The check continues with the next key.
+
+The start of a node (at the start of the run, and after a `kill` or `fullsync` fault) uses the same limit. The
+harness sends `PING` every 0.1 seconds until the node answers `PONG`. A node that refuses the connection or answers
+`LOADING` (it loads its RDB or AOF) is starting, and the wait continues for at most `--node-wait` seconds. The
+harness writes a progress line every 15 seconds of the wait. The start fails at once when the `valkey-server`
+process of the node stops, or when the harness cannot find that process (`/proc`, title with `:<port>`) 15 seconds
+after the start.
 
 ## Faults
 
@@ -496,7 +503,7 @@ can log `WATCHDOG` lines. These lines do not fail the run, but `bench.txt` shows
 | `--vis-timeout S` | 60 | Seconds until a probe that is not visible is a timeout |
 | `--vis-poll-ms MS` | 1 | Shortest poll interval of a probe |
 | `--converge-timeout S` | 120 | Seconds to wait for a check that passes |
-| `--node-wait S` | 300 | Seconds that a check waits for a node that is not ready |
+| `--node-wait S` | 300 | Seconds that a check, or the start of a node, waits for a node that is not ready |
 | `--max-local-p99-ms MS` | 0 | Bound of the local p99. 0 is no bound. |
 | `--max-local-max-ms MS` | 0 | Bound of the local max. 0 is no bound. |
 | `--max-vis-p99-ms MS` | 0 | Bound of the visibility p99. 0 is no bound. |
