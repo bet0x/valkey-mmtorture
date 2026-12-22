@@ -1852,7 +1852,9 @@ class Faults(threading.Thread):
         of the software watchdog ends the nanosleep of DEBUG SLEEP early (also in Valkey without multi-master): a
         DEBUG SLEEP 2 stopped the node for about 1 s only. So one pipeline sets watchdog-period 0, sleeps, and sets the
         old period again. The node reads the three commands at once and runs them without events between them. The
-        detail shows the measured stop time."""
+        detail shows the measured stop time. The multi-master branch sleeps the full time since its DEBUG SLEEP fix,
+        but --src can name stock Valkey or an older build, so the pipeline stays; it also keeps a WATCHDOG stack trace
+        of each sleep fault out of the node log."""
         c = self.cl.conn(i, STALL_S + 15)
         try:
             r = c.cmd('CONFIG', 'GET', 'watchdog-period')
