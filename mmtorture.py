@@ -25,121 +25,20 @@ import threading
 import time
 import traceback
 
+from mmt import cli as mmt_cli
+from mmt import results as mmt_results
+from mmt.common import Conn, RErr, parse_info, WAIT_STEP
+from mmt.nodes import LocalNode, stop_nodes
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT_MIN, PORT_MAX = 7801, 7899
 HOST = '127.0.0.1'
 FAULTS_ON = False
-WAIT_STEP = 5.0
 NOT_READY = ('LOADING', 'BUSY', 'MASTERDOWN', 'TRYAGAIN')
 TOKEN_MARK_S = 0.002
 TOKEN_RE = re.compile(r'^([a-z]+)\.(\d+)\.(\d+);?$')
 STALL_S = 2
 KILL_LOSS_KINDS = ('missing elements', 'counter', 'hash field', 'zset member', 'stream length')
-
-
-class RErr(str):
-    """An error reply from the server."""
-
-
-class Conn:
-    """Minimal RESP2 client with pipelining."""
-
-    def __init__(self, host, port, timeout=30.0, on_wait=None):
-        self.s = socket.create_connection((host, port), timeout=5)
-        self.s.settimeout(timeout)
-        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.buf = bytearray()
-        self.p = 0
-        self.on_wait = on_wait
-
-    def close(self):
-        try:
-            self.s.close()
-        except OSError:
-            pass
-
-    @staticmethod
-    def enc(cmds):
-        out = []
-        for c in cmds:
-            out.append(b'*%d\r\n' % len(c))
-            for a in c:
-                b = a if isinstance(a, bytes) else str(a).encode('latin-1')
-                out.append(b'$%d\r\n%s\r\n' % (len(b), b))
-        return b''.join(out)
-
-    def send(self, cmds):
-        self.s.sendall(self.enc(cmds))
-
-    def _fill(self):
-        """Read more bytes. With on_wait, wait in steps of WAIT_STEP seconds and call on_wait(seconds waited) after
-        each step without data. on_wait can stop the wait with an exception."""
-        if self.on_wait is not None:
-            t0 = time.monotonic()
-            while not select.select([self.s], [], [], WAIT_STEP)[0]:
-                self.on_wait(time.monotonic() - t0)
-        d = self.s.recv(262144)
-        if not d:
-            raise ConnectionError('connection closed by server')
-        self.buf += d
-
-    def _line(self):
-        while True:
-            i = self.buf.find(b'\r\n', self.p)
-            if i >= 0:
-                ln = bytes(self.buf[self.p:i])
-                self.p = i + 2
-                return ln
-            self._fill()
-
-    def _parse(self):
-        ln = self._line()
-        t = ln[:1]
-        v = ln[1:]
-        if t == b'+':
-            return v.decode('latin-1')
-        if t == b'-':
-            return RErr(v.decode('latin-1'))
-        if t == b':':
-            return int(v)
-        if t == b'$':
-            n = int(v)
-            if n < 0:
-                return None
-            while len(self.buf) - self.p < n + 2:
-                self._fill()
-            s = self.buf[self.p:self.p + n].decode('latin-1')
-            self.p += n + 2
-            return s
-        if t == b'*':
-            n = int(v)
-            if n < 0:
-                return None
-            return [self._parse() for _ in range(n)]
-        raise ConnectionError('bad RESP type %r' % t)
-
-    def read(self):
-        if self.p > 65536:
-            del self.buf[:self.p]
-            self.p = 0
-        return self._parse()
-
-    def cmd(self, *args):
-        self.send([args])
-        return self.read()
-
-    def pipe(self, cmds):
-        self.send(cmds)
-        return [self.read() for _ in cmds]
-
-
-def parse_info(text):
-    d = {}
-    for ln in text.splitlines():
-        if ':' in ln and not ln.startswith('#'):
-            k, v = ln.split(':', 1)
-            d[k.strip()] = v.strip()
-    return d
 
 
 def now_str(t=None):
@@ -1586,80 +1485,15 @@ class Cluster:
         except (OSError, ConnectionError):
             return False
 
+    def node(self, i):
+        """Return the LocalNode of node i, with the pid that the harness knows."""
+        n = LocalNode(self.names[i], self.ports[i], self.dirs[i], self.srv, self.args(i)[1:])
+        n.pid = self.pids[i]
+        return n
+
     def start_node(self, i):
-        """Start node i and wait until it answers PING with PONG. A node that does not accept connections yet, or
-        that answers LOADING while it loads its RDB or AOF, is starting: the wait continues for at most --node-wait
-        seconds. The wait fails at once when the process of the node stops, or when the harness cannot find the
-        process of the node 15 s after the start."""
-        os.makedirs(self.dirs[i], exist_ok=True)
-        p = subprocess.run(self.args(i), capture_output=True, text=True)
-        if p.returncode != 0:
-            raise RuntimeError('start %s failed: %s' % (self.names[i], p.stderr or p.stdout))
-        nn = self.names[i]
-        old = self.pids[i]
-        t = logged = time.time()
-        pid = 0
-        while True:
-            if not pid:
-                pid = self.find_pid(i, old)
-            state = self.start_state(i)
-            waited = time.time() - t
-            if state == 'up':
-                break
-            if pid and not self.pid_is_node(pid, i):
-                raise RuntimeError('node %s stopped %.1f s after its start (pid %d, last state: %s), see %s' % (
-                    nn, waited, pid, state, os.path.join(self.dirs[i], 'log')))
-            if not pid and waited >= 15:
-                raise RuntimeError('node %s has no valkey-server process %.1f s after its start (last state: %s), '
-                                   'see %s' % (nn, waited, state, os.path.join(self.dirs[i], 'log')))
-            if waited >= self.a.node_wait:
-                raise RuntimeError('node %s did not answer PING with PONG in %.0f s (--node-wait %d), last state: '
-                                   '%s' % (nn, waited, self.a.node_wait, state))
-            if time.time() - logged >= 15:
-                logged = time.time()
-                plog('start of node %s: %s after %.0f s. The wait continues, at most %d s (--node-wait).' % (
-                    nn, state, waited, self.a.node_wait))
-            time.sleep(0.1)
-        self.pids[i] = pid or self.find_pid(i, old)
-        if time.time() - t >= 15:
-            plog('node %s answers PONG %.1f s after its start' % (nn, time.time() - t))
-
-    def start_state(self, i):
-        """Return the state of a starting node i: 'up' when it answers PING with PONG, 'loading' when it answers
-        LOADING, else a text that tells why there is no PONG."""
-        try:
-            c = self.conn(i, 3)
-        except OSError as e:
-            return 'no connection (%s)' % e
-        try:
-            r = c.cmd('PING')
-        except (OSError, ConnectionError) as e:
-            return 'no reply to PING (%s %s)' % (type(e).__name__, e)
-        finally:
-            c.close()
-        if r == 'PONG':
-            return 'up'
-        if isinstance(r, RErr) and r.startswith('LOADING'):
-            return 'loading'
-        return 'reply %r to PING' % (r,)
-
-    def pid_is_node(self, pid, i):
-        """Return True if process pid runs valkey-server with the title of node i (it contains :<port>)."""
-        try:
-            with open('/proc/%d/cmdline' % pid, 'rb') as f:
-                title = f.read()
-        except OSError:
-            return False
-        return b'valkey-server' in title and (b':%d' % self.ports[i]) in title
-
-    def find_pid(self, i, old=0):
-        """Return the pid of the valkey-server process of node i, from the process titles in /proc, or 0. The server
-        sets its title before it opens its port and before it loads its data. The pid old (a killed process of the
-        node that can still exit) does not count."""
-        for d in os.listdir('/proc'):
-            if d.isdigit() and int(d) != old and self.pid_is_node(int(d), i):
-                return int(d)
-        return 0
+        """Start node i and wait until it answers PING with PONG (LocalNode.start, at most --node-wait seconds)."""
+        self.pids[i] = self.node(i).start(self.a.node_wait, plog)
 
     def link(self, i):
         c = self.conn(i)
@@ -1685,31 +1519,8 @@ class Cluster:
         return False, last
 
     def stop_all(self):
-        for i in range(self.a.nodes):
-            try:
-                c = self.conn(i, 5)
-                c.send([['SHUTDOWN', 'NOSAVE']])
-                c.close()
-            except (OSError, ConnectionError):
-                pass
-        t = time.time()
-        while time.time() - t < 10 and any(self.own_pid(i) for i in range(self.a.nodes)):
-            time.sleep(0.2)
-        for i in range(self.a.nodes):
-            if self.own_pid(i):
-                plog('node %s did not stop after SHUTDOWN in 10 s: kill -9 of pid %d' % (self.names[i], self.pids[i]))
-                try:
-                    os.kill(self.pids[i], signal.SIGKILL)
-                except OSError:
-                    pass
-
-    def own_pid(self, i):
-        """Return True if the process of node i (the pid that the harness started) still runs. A node that does not
-        answer (stopped, or in a long stall) still has its process. The check reads the process title, so a pid that
-        another process got later does not count."""
-        if not self.pids[i]:
-            return False
-        return self.pid_is_node(self.pids[i], i)
+        """SHUTDOWN NOSAVE of all nodes; kill -9 of each node process that still runs after 10 s."""
+        stop_nodes([self.node(i) for i in range(self.a.nodes)], 10, plog)
 
 
 class Prober(threading.Thread):
@@ -4689,7 +4500,7 @@ def setup_error(msg):
 
 
 def main(argv=None):
-    a = parse_args(argv or sys.argv[1:])
+    a = parse_args(sys.argv[1:] if argv is None else argv)
     a.src = os.path.abspath(a.src)
     if a.topology == 'pair' and a.nodes != 2:
         setup_error('pair needs --nodes 2')
@@ -4729,7 +4540,8 @@ def main(argv=None):
         except (OSError, subprocess.SubprocessError):
             pass
     cfg['git_sha'] = sha
-    S = {'run_dir': run_dir, 'config': cfg, 'checks': {}, 'git_sha': sha}
+    S = {'mode': 'torture', 'run_dir': run_dir, 'config': cfg, 'checks': {}, 'git_sha': sha}
+    t_run = time.time()
     try:
         try:
             for i in range(a.nodes):
@@ -4769,6 +4581,8 @@ def main(argv=None):
         if not a.keep:
             cl.stop_all()
             plog('nodes stopped')
+        mmt_results.record_from_summary(os.path.abspath(a.out), 'torture', run_dir, t_run,
+                                        ('setup_error',))
 
 
 def wait_faults(faults, limit):
@@ -5020,4 +4834,4 @@ def run_load_and_checks(a, cl, cfg, S, run_dir):
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    mmt_cli.run(sys.argv[1:], main, PORT_MIN, PORT_MAX)

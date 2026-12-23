@@ -1,7 +1,26 @@
 # valkey-mmtorture
 
-A load and check harness for Valkey multi-master (MM). It starts local MM nodes, sends mixed commands to all nodes at
-the same time, and then checks that all nodes have the same data.
+A load and check harness for Valkey multi-master (MM). It has one command line with one mode for each kind of lab run:
+
+| Mode | What it does |
+|---|---|
+| `torture` | Starts local MM nodes, sends mixed commands to all nodes at the same time, then checks that all nodes have the same data. `--bench` gives a per-type table of latency, visibility, convergence and integrity. |
+| `soak` | Hours of sustained load on a local mesh or on two local MM clusters, with checks each 60 s, convergence checks, benign events (BGSAVE, BGREWRITEAOF, a kill of an MM link) and memory slopes. |
+| `jepsen` | Partitions, link delays, clock skew, kill, SIGTERM and SIGSTOP of nodes in Docker containers, with a history checker (registers, counters, lists). |
+| `wan` | 3 MM nodes and 1 plain replica in Docker, with `tc netem` on the peer links: steady load, a cut, a restart, a full sync with merge, flow control. |
+| `check` | Checks the history of a jepsen run again. |
+| `image` | Builds the Docker lab image of the `jepsen` and `wan` modes. |
+| `tool` | Helpers of the lab runs (reports, key diffs, op streams, TTL probes). |
+
+```
+python3 mmtorture.py <mode> [options]
+python3 mmtorture.py <mode> --help
+```
+
+All modes use the same node start and stop code (`mmt/nodes.py` for local nodes, `mmt/containers.py` for Docker),
+the same checker (`mmt/check.py`: digests and convergence, registers, counters, lists, node logs) and the same result
+format (see [Results](#results)). Without a mode name, the `torture` mode runs: `python3 mmtorture.py --topology
+mesh` operates as before.
 
 A unit test sends a few frames in a known order. This harness acts like an application. Each node gets several
 threads, each thread uses a pipeline, and two nodes often write the same key at the same time. Use it to find:
@@ -10,6 +29,7 @@ threads, each thread uses a pipeline, and two nodes often write the same key at 
 - commutative writes that are lost or applied twice
 - slow answers and event loop stalls
 - crashes, assertions and errors that a normal Valkey does not give
+- links that do not come back with a partial resync, full syncs and merges that must not occur
 
 The harness uses only the Python 3 standard library. It has its own RESP2 client with pipelining.
 
@@ -18,19 +38,46 @@ The harness uses only the Python 3 standard library. It has its own RESP2 client
 - Python 3.8 or later on Linux.
 - A build of Valkey with multi-master support: [bet0x/valkey](https://github.com/bet0x/valkey), branch `unstable`.
   Upstream Valkey does not have multi-master.
-- Free local ports. The default range is 7801 to 7899.
+- Free local ports. The default range of the local modes is 7801 to 7899.
+- `jepsen` and `wan`: Docker, and the lab image (see [Lab image](#lab-image)). The containers get `--cap-add
+  NET_ADMIN` for `iptables` and `tc` in their own network namespace. The host needs no root.
 
-## Run
+## Results
+
+Each run writes one run directory and appends one line to `results.jsonl` in the output directory (`--out`, default
+`runs/`). Each run directory has:
+
+| File | Contents |
+|---|---|
+| `summary.json` | All data of the run, for scripts. It always has `mode`, `run` and `verdict`. |
+| `summary.txt` | The result, for people |
+
+The line in `results.jsonl` has `mode`, `run`, `verdict`, `start`, `end`, `duration_s` and the short figures of the
+mode. Verdicts:
+
+| Verdict | Meaning |
+|---|---|
+| `PASS` | All checks passed |
+| `FAIL` | A check failed. `torture` gives the names of the failed checks: `FAIL (model, logs)`. |
+| `CHECK` | `soak` only: the checks passed, but a memory counter grows or the clients got errors. A person must look. |
+| `ERROR` | The setup or the harness failed |
+
+Exit codes of all modes: 0 `PASS` (and `CHECK`), 1 `FAIL`, 2 setup or config error, 3 internal error of the harness.
+
+To also append the progress lines to a file, set `MMTORTURE_LOG=/path/to/file`. The lines of the `soak`, `jepsen` and
+`wan` modes have the tag in `MMTORTURE_TAG` (default `mmtorture`): `<time> <tag>: <text>`.
+
+## Torture mode
 
 Give the directory with `valkey-server` and `valkey-cli` with `--src`, or set `VALKEY_SRC`. If you do neither, the
 harness uses the `valkey-server` in your `PATH`.
 
 ```
 export VALKEY_SRC=/path/to/valkey/src
-python3 mmtorture.py --topology mesh --duration 60
-python3 mmtorture.py --topology tester --duration 60
-python3 mmtorture.py --topology mesh --duration 90 --faults --rate 400
-python3 mmtorture.py --topology chain --nodes 4 --duration 60
+python3 mmtorture.py torture --topology mesh --duration 60
+python3 mmtorture.py torture --topology tester --duration 60
+python3 mmtorture.py torture --topology mesh --duration 90 --faults --rate 400
+python3 mmtorture.py torture --topology chain --nodes 4 --duration 60
 ```
 
 To measure the latency, the visibility, the convergence and the integrity of each data type, use `--bench`. See
@@ -47,7 +94,7 @@ Exit codes:
 
 The harness stops the nodes at the end. Use `--keep` to leave them running.
 
-Each run writes to `runs/<YYYYmmdd-HHMMSS>-<topology>/`:
+Each run writes to `runs/<YYYYmmdd-HHMMSS>-<topology>/` (and one line to `runs/results.jsonl`):
 
 | File | Contents |
 |---|---|
@@ -57,8 +104,6 @@ Each run writes to `runs/<YYYYmmdd-HHMMSS>-<topology>/`:
 | `config.json` | The options of the run and the server version |
 | `nodes/<name>/log` | The log of each node |
 | `harness-error.txt` | Only after an internal error of the harness: the traceback |
-
-To also append the progress lines to a file, set `MMTORTURE_LOG=/path/to/file`.
 
 ## Topologies
 
@@ -519,9 +564,286 @@ mode.
 The clients and the probers use CPU on the same host as the nodes. The latency includes the scheduling delay of the
 host.
 
+## Soak mode
+
+Hours of sustained load on local nodes, with a check each 60 s (a tick). `--src` and `VALKEY_SRC` operate as in the
+torture mode.
+
+```
+python3 mmtorture.py soak --topology mesh --base-port 7861 --duration 14400
+python3 mmtorture.py soak --topology cluster --base-port 7871 --duration 14400
+```
+
+Topologies:
+
+| Topology | Nodes |
+|---|---|
+| `mesh` | n1, n2, n3: a closed 3-node MM mesh (`REPLICAOF ADD`), ports BASE to BASE+2. r1: a plain replica of n1, port BASE+3. n2 has `appendonly yes`. |
+| `cluster` | Two MM clusters A and B, 3 shards each with 1 replica each, linked as peer clusters (`multi-master-peers`). A primaries BASE to BASE+2, A replicas BASE+3 to BASE+5, B primaries BASE+10 to BASE+12, B replicas BASE+13 to BASE+15. The cluster bus is the port + 10000. a2 has `appendonly yes`. |
+
+Load: one process for each primary, `--rate` ops/s (default 3000) in pipelines of `--depth` (10). The mix: GET, SET,
+SET EX, EXPIRE, PERSIST, DEL, APPEND, SETRANGE, SETBIT, INCR, INCRBY, DECR, INCRBYFLOAT, HSET, HDEL, HINCRBY, LPUSH,
+RPUSH, LPOP, RPOP, LTRIM, SADD, SREM, ZADD, ZINCRBY, ZREM, XADD, XTRIM, DEL and EXPIRE of collections, MSET (mesh
+only). 20000 string keys, 2000 hashes, 1000 lists, 1000 sets, 1000 zsets, 500 streams. All primaries write the same
+keys (cluster: a_i and b_i, the owners of the same slots), so LWW conflicts occur. A probe connection of each primary
+sends one SET each 100 ms and measures its round trip.
+
+Checks of each tick (a failure stops the soak; `--keep-on-fail` leaves the nodes up):
+
+- each node answers, its process runs, and its log has no crash text
+- `mm_divergence_detected` does not increase
+- no full sync and no merge after the setup (`sync_full`, the MM merge counters, the full sync lines of the log)
+- the replication offset of each node moves under load
+- the roles do not change (no failover)
+
+Each `--quiesce` ticks (default 5) the load pauses, and the nodes must converge in `--qtimeout` seconds (120): no
+pending or waiting frames, equal `mm_digest` (mesh: the MM nodes; cluster: a_i and b_i) and equal `DEBUG DIGEST`
+(mesh: all nodes and the plain replica; cluster: a_i, b_i and each replica with its primary).
+
+Events: one each `--event-every` ticks (default 5, at ticks 2, 7, 12, ...), in turn from `--events` (default
+`bgsave,bgrewriteaof,clientkill`):
+
+| Event | What |
+|---|---|
+| `bgsave` | BGSAVE on a node, all nodes in turn |
+| `bgrewriteaof` | BGREWRITEAOF on the AOF node |
+| `clientkill` | A kill (`CLIENT KILL ID`) of one MM link of a primary, the primaries in turn. The link must come back with a partial resync in `--link-timeout` seconds (30), else the soak fails. |
+
+The MM link of the `clientkill` event:
+
+- `mesh`: the primary link of the node (`CLIENT LIST TYPE master`). Partial resync: the node logs "Successful partial
+  resynchronization with primary" and no "Partial resynchronization not possible", `master_link_status` is `up`, and
+  the primary link is a new connection (a new local address; the cached primary client keeps its ID).
+- `cluster`: in turn, the forward link of the node to the peer cluster node (an outgoing client to the address of
+  the peer), or the peer link that the peer cluster node opened to it (an incoming client from the local address of the
+  forward link of the peer). Cluster primaries have no link of type `master`. Partial resync: the forward link (of
+  the node, or of the peer) is a new connection, its `master_<i>` entry is `state=up`, its frames get ACKs again
+  (`replay_last_acked` goes above its value before the kill), and the two nodes do no merge and no full sync (the
+  counters of the tick check, `replay_fullsync_requests` of the link).
+
+At the end: a final convergence, `--idle` seconds (60) without load for the GC, a convergence again, and the slope of
+each memory counter (a linear fit over the last `--slope-window` seconds after `--warmup`). A counter that grows more
+than `--max-growth-pct-h` percent per hour (and more than 2 % over the window) is a growth flag: the verdict is `CHECK`.
+Load errors also give `CHECK`.
+
+Files of the run directory `runs/<time>-soak-<topology>[-<tag>]/`: `summary.json`, `summary.txt`, `events.log` (setup,
+events, link kills, quiesce results, warnings), `samples.jsonl` (INFO fields, latency and DB size of each node, each
+tick), `load-<node>.jsonl` (ops, errors and latency percentiles of each loader, each 60 s), `nodes/<node>/log`, and
+after a failure `fail.txt` (the reason and INFO of all nodes). One progress line each `--summary-every` seconds (1800).
+
+Other options: `--no-aof` (no AOF node), `--seed` (122), `--server-args`, `--node-wait`, `--monitor TEXT` (record the
+MONITOR lines of each node that contain TEXT), `--tag`.
+
+## Jepsen mode
+
+A partition test in Docker containers. The nodes run in containers of the lab image (see [Lab image](#lab-image)) on
+an own bridge network (`--subnet`, the first three octets of a /24; `--prefix` names the containers and the network).
+The host connects to the container IPs, so the mode uses no host port.
+
+```
+python3 mmtorture.py jepsen --image valkey-mm:lab --nodes 3 --duration 600 --seed 1 --aof yes
+python3 mmtorture.py jepsen --image valkey-mm:lab --clusters 2 --cluster-size 3 --duration 600 --seed 21 --aof yes
+python3 mmtorture.py check runs/<run>
+```
+
+- Mesh (`--nodes N`): each node does `REPLICAOF ADD` of all others. Cluster (`--clusters C --cluster-size S`): C
+  clusters of S primaries, the same slot split, `multi-master-peers` to the first node of each other cluster.
+- Server: `active-replica yes`, `multi-master yes`, `repl-timeout 10`, `appendonly` from `--aof yes|no|mixed` (mixed:
+  every second node), `appendfsync everysec`.
+- Nemesis (`--fault-kinds`, default all; `--no-faults` for none): partitions with iptables in the network namespace of
+  each container (halves, isolate, pair, one way, bridge with 5 or more nodes, cluster sides; DROP or REJECT, held 3 to
+  30 s), delay and jitter with tc netem, `kill -9` and a start (only after a stable point), SIGTERM and a start,
+  SIGSTOP and SIGCONT, and combinations. The clock nemesis sets a skew of up to `--max-skew-ms` (3000) for each node
+  with the clock skew shim (`SKEW_FILE=/skew/<node>`). The harness writes the iptables rules again after a start of a
+  container, because the rules go away with the network namespace.
+- Load: `--workers` (3) local workers and 1 roaming worker for each node (cluster: for each cluster, routed by slot),
+  `--rate` (60) ops/s each: SET, SET PX, DEL, SET on keys of one worker, INCRBY, SADD, SREM, DEL of sets, HSET, HDEL,
+  DEL of hashes, RPUSH, DEL of lists, GET. Each operation is recorded with its invoke and complete time and its result
+  (ok, fail, unknown). Sentinel writes (`ck:<node>`) show how far the writes of a node reached its peers.
+- End: heal all, wait for convergence (all `mm_status ok`, equal `DEBUG DIGEST` and `mm_digest` in each group of nodes
+  with the same slots, two times in a row; at most `--converge-timeout` s), wait `--ttl-wait` s (12) for the TTLs,
+  dump all keys of each node, save INFO, CLIENT LIST and the state of each container, then check.
+
+The checker (`mmt/check.py`, also `mmtorture.py check RUN`):
+
+- Registers (string values, hash fields, set members, list elements): LWW. The final value must come from a write that
+  no acknowledged durable write certainly follows. The order is certain when the clock bounds do not overlap (lower:
+  the invoke time + the lowest skew of the node; upper: the highest wall clock + skew of any node up to the complete
+  time, because the HLC takes the highest clock; margin 5 ms, a skew change takes effect within 0.15 s), or when the
+  two writes went to one node process one after the other.
+- Deletes and expires are writes of "absent". An expire is a delete at the TTL clock. A DEL, SREM or HDEL that removed
+  nothing is not propagated (upstream dirty rule) and is skipped.
+- Durable: acknowledged, and its node process was not killed before a sentinel written after it was seen on a peer, or
+  with AOF not killed within 2.5 s. SIGTERM with AOF is durable.
+- Counters: on each node, the durable sum <= the value <= the sum of all increments that can have applied.
+- Lists: no duplicates, no unknown elements, the push order of one worker on one node process.
+- All sides: the same key dump; convergence; the same DEBUG DIGEST after the TTL wait; no key with a TTL left.
+- Node logs: `ASSERTION FAILED`, `crashed by signal`, `BUG REPORT` or `Guru Meditation` fail the run; `WATCHDOG` and
+  `divergence` lines are counted.
+
+Files of the run directory `runs/<--name or time-jepsen-<kind>-s<seed>>/`: `summary.json`, `summary.txt`,
+`config.json`, `history.jsonl`, `events.json` (faults, skew log, sentinels), `samples.jsonl` (`mm_status` of each node
+each second), `converge.json`, `dumps.json`, `run.log`, `nodes/<node>/` (`valkey.log`, `info.txt`, `clients.txt`,
+`container-state.txt`). `--keep` leaves the containers running.
+
+## Wan mode
+
+3 MM nodes (n1, n2, n3, full mesh) and 1 plain replica (r1 of n1) in Docker containers of the lab image. Each container
+has two networks: `<prefix>-cli` (clients, host ports `--host-port`+1 to +4 on 127.0.0.1, no netem) and
+`<prefix>-wan` (internal: peer and replica links). tc netem on the egress of the WAN interface of each container. So
+the client latency shows only the server side (for example flow control holds), and the WAN cost is on the links
+between the nodes.
+
+```
+python3 mmtorture.py wan <scenario> <profile> [key=value ...] [--tag T] [--image I] [--dry-run]
+python3 mmtorture.py wan cut wan --tag m --dry-run
+```
+
+- Profiles: `lan` (no netem) and `wan`: one-way delay n1 50 ms, n2 75 ms, n3 100 ms, r1 50 ms, jitter 10, 15, 20, 10
+  ms (normal distribution), loss 0.5 %, rate 20 mbit, limit 5000.
+- Server: `save "3600 1"`, `appendonly no`, `repl-timeout 10`, `repl-backlog-size 10mb` (1mb in `fullsync`),
+  `multi-master-flow-control yes`, `multi-master-flow-max-lag 500`, `multi-master-no-forward no`, fixed origin IDs.
+- Load: 2 threads for each MM node, 250 commands/s each, one command for each round trip: SET of 200-byte values,
+  INCRBY on 1000 shared counters, HSET, SADD, ZINCRBY on shared keys.
+- Scenarios:
+
+  | Scenario | What |
+  |---|---|
+  | `steady` | 60 s of load |
+  | `cut` | WAN egress of n3 100 % loss for 25 s at t=15 s; time until all links are up after the heal |
+  | `restart` | `docker restart` of n2 at t=15 s (SIGTERM, save, PSYNC); time until it is ready |
+  | `fullsync` | 150000 preloaded keys of 256 bytes. `mode=overflow`: cut of n3 for 40 s with a 1mb backlog, so the PSYNC after the heal fails. `mode=relink`: `REPLICAOF REMOVE` and `ADD` of the primary of n3. Time until the full sync with merge is done, WAN bytes of the window, merge log lines. |
+  | `flow` | 4 threads x 400/s with 1 KB values (more than the links carry) |
+
+- Parameters (`key=value`): `rate`, `threads`, `vsize`, `keys`, `dur`, `max_lag`, `flow`, `repl_timeout`, `backlog`,
+  `conv_limit`, `cut_at`, `cut_s`, `restart_at`, `relink_at`, `preload`, `pvsize`, `nofwd`, `loss`, `cap` (rate),
+  `jitter`, `mode`.
+- Measures: client latency (p50, p99, max), writes done, errors; convergence after the load stops (the 3 MM nodes
+  synced with equal `mm_digest` and all 4 nodes with equal `DEBUG DIGEST`, 3 polls in a row); full syncs served and
+  partial syncs; flow control holds; WAN bytes (tx of the WAN interface, per second and per client write); log lines
+  of a crash, an assertion, a WATCHDOG, a divergence.
+- Verdict: `PASS` when the nodes converged and the logs have no such line, else `FAIL`; `ERROR` after an exception.
+  Most wan runs are measures: read the figures, not only the verdict.
+- `--dry-run` starts nothing. It prints the containers, addresses, server arguments, netem commands, load and events
+  of the run, and checks docker, the image, the container names, the subnets and the host ports.
+
+Files of the run directory `runs/<scenario>-<profile>-<tag>/`: `summary.json` (all figures and the parameters),
+`summary.txt`, `samples.jsonl` (INFO fields and WAN bytes of each node each second), `<node>.log`.
+
+## Lab image
+
+The `jepsen` and `wan` modes use one image: the `valkey-server` and `valkey-cli` of a host build, the clock skew shim
+of the test suite (`tests/helpers/clock_skew.c`), iptables and iproute2 (`docker/Dockerfile`). The base image must
+have the glibc of the host (default `ubuntu:26.04`, `--base`).
+
+```
+make -C /path/to/valkey/src -j8 valkey-server valkey-cli
+python3 mmtorture.py image --src /path/to/valkey --tag valkey-mm:lab
+```
+
+The image has the label `org.opencontainers.image.revision` and the environment variable `VALKEY_REV` with the git
+revision of the tree (`-dirty` with changes). The jepsen mode writes it to `config.json`, the wan mode to
+`summary.json`. `MMTORTURE_IMAGE` sets the default `--image`.
+
+## Tools
+
+`python3 mmtorture.py tool <name> ...`:
+
+| Tool | What |
+|---|---|
+| `report RUN` | The text summary of a run directory of any mode |
+| `keydiff PORT PORT ...` | The keys whose `DEBUG DIGEST-VALUE` or type differ on local nodes, with the values, the TTLs and `DEBUG MM-KEYINFO` |
+| `opsof RUN KEY [SEED]` | The commands of each soak loader on one key, from the seed again, with the minute of each command |
+| `opsplit --base-port P [--only ops] [--without ops]` | A 3-node mesh with a part of the soak load; divergences and convergence |
+| `ttlwatch --base-port P` | A 3-node mesh with the list load: the TTLs that go away while the key stays |
+| `edgettl BASE N [HSET\|HINCRBY]` | Hash writes on n2 at -4 to +4 ms around the expire time of the key on n1 |
+| `opttl BASE` | The TTL of a key that a write on another node makes again after an element delete emptied it |
+| `aofgrep FILE KEY` | The commands of an AOF file that contain the key |
+| `holds RUN HH:MM:SS` | Wan: the seconds each node held the client writes after the heal of a cut |
+| `wantable [TAG ...]` | Wan: a markdown table of the newest run of each name in `--out` |
+
+## Reproduce the lab runs of 2026-12-22
+
+The lab runs of 2026-12-22 used copies of these modes in separate scripts. These commands give the same load, events,
+checks and pass rules. Set the progress file and tag as the labs did:
+
+```
+export VALKEY_SRC=/path/to/valkey/src MMTORTURE_LOG=/path/to/PROGRESS.log
+```
+
+Soak (`MMTORTURE_TAG=T-122`): the two 4 h runs ran at the same time on one host. Default options (3000 ops/s for each primary,
+events each 5 min, a convergence check each 5 min, 30 min warmup, 3 h slope window):
+
+```
+python3 mmtorture.py soak --topology mesh --base-port 7861 --duration 14400 --tag 4h-b
+python3 mmtorture.py soak --topology cluster --base-port 7871 --duration 14400 --tag 4h-c
+python3 mmtorture.py soak --topology mesh --base-port 7861 --duration 900          # the 15 min checks
+python3 mmtorture.py soak --topology cluster --base-port 7871 --duration 900
+```
+
+The 2026-12-22 cluster runs had a `clientkill` event that did nothing (no link of type `master` on a cluster primary).
+This version kills the forward and the peer links in cluster mode, so a cluster run has 16 link kills in 4 h.
+
+Jepsen (`MMTORTURE_TAG=T-123`), 600 s each, in three lanes (own prefix and subnet), image of the build under test:
+
+```
+J="python3 mmtorture.py jepsen --image valkey-mm:lab --duration 600"
+# lane a: 10.123.7 / t123a, lane b: 10.123.8 / t123b, lane c: 10.123.9 / t123c
+$J --prefix t123a --subnet 10.123.7 --nodes 3 --seed 1 --aof yes --name 3n-s1
+$J --prefix t123a --subnet 10.123.7 --nodes 3 --seed 2 --aof no --name 3n-s2
+$J --prefix t123a --subnet 10.123.7 --nodes 3 --seed 3 --aof mixed --name 3n-s3
+$J --prefix t123a --subnet 10.123.7 --nodes 3 --seed 4 --aof yes --name 3n-s4
+$J --prefix t123a --subnet 10.123.7 --nodes 3 --seed 5 --aof no --name 3n-s5
+$J --prefix t123b --subnet 10.123.8 --nodes 3 --seed 6 --aof mixed --name 3n-s6
+$J --prefix t123b --subnet 10.123.8 --nodes 3 --seed 7 --aof yes --name 3n-s7
+$J --prefix t123b --subnet 10.123.8 --nodes 3 --seed 8 --aof no --name 3n-s8
+$J --prefix t123b --subnet 10.123.8 --nodes 3 --seed 9 --aof mixed --name 3n-s9
+$J --prefix t123b --subnet 10.123.8 --nodes 3 --seed 10 --aof yes --name 3n-s10
+$J --prefix t123a --subnet 10.123.7 --nodes 5 --seed 11 --aof yes --name 5n-s11
+$J --prefix t123b --subnet 10.123.8 --nodes 5 --seed 12 --aof no --name 5n-s12
+$J --prefix t123a --subnet 10.123.7 --nodes 5 --seed 13 --aof mixed --name 5n-s13
+python3 mmtorture.py jepsen --image valkey-mm:lab --prefix t123c --subnet 10.123.9 --clusters 2 --cluster-size 3 \
+    --duration 150 --seed 5 --aof no --fault-kinds kill,term,pause,sides --name c2x3-repairstuck-rerun-s5
+$J --prefix t123c --subnet 10.123.9 --clusters 2 --cluster-size 3 --seed 21 --aof yes --name c2x3-s21
+$J --prefix t123c --subnet 10.123.9 --clusters 2 --cluster-size 3 --seed 22 --aof no --name c2x3-s22
+$J --prefix t123c --subnet 10.123.9 --clusters 2 --cluster-size 3 --seed 23 --aof mixed --name c2x3-s23
+```
+
+The seed gives the same nemesis and worker choices; the timing of the host changes the history.
+
+Wan (`MMTORTURE_TAG=T-339`), the matrix, each run one time (host ports 7951-7954, networks 10.93.1/10.93.2):
+
+```
+W="python3 mmtorture.py wan --image valkey-mm:lab --prefix t339 --cli-subnet 10.93.1 --wan-subnet 10.93.2 --host-port 7950"
+$W steady lan --tag m;    $W steady wan --tag m
+$W steady wan max_lag=2000 --tag lag2000;    $W steady wan nofwd=yes --tag nofwd
+$W cut lan --tag m;       $W cut wan --tag m
+$W restart lan --tag m;   $W restart wan --tag m
+$W fullsync lan --tag m;  $W fullsync wan --tag m
+$W fullsync lan mode=relink --tag relink;    $W fullsync wan mode=relink --tag relink
+$W flow lan --tag m;      $W flow wan --tag m
+$W flow wan max_lag=2000 --tag lag2000;      $W flow wan flow=no --tag off
+python3 mmtorture.py tool wantable
+```
+
+The relink check with the fix (`MMTORTURE_TAG=T-414`, host ports 7961-7964, networks 10.94.1/10.94.2) and the cut
+with the catch-up budget (`MMTORTURE_TAG=T-443`, host ports 7961-7964, networks 10.96.11/10.96.12):
+
+```
+python3 mmtorture.py wan fullsync wan mode=relink dur=200 --tag relink-fix2 --image valkey-mm:lab \
+    --prefix t414 --cli-subnet 10.94.1 --wan-subnet 10.94.2 --host-port 7960
+python3 mmtorture.py wan cut wan --tag m --image valkey-mm:lab \
+    --prefix t443 --cli-subnet 10.96.11 --wan-subnet 10.96.12 --host-port 7960
+python3 mmtorture.py tool holds runs/cut-wan-m <heal time HH:MM:SS>
+```
+
+Add `--dry-run` to a wan command to check its config first. The 2026-12-22 WAN images had the binaries built in a
+Debian container; the lab image has host binaries. The server code is the same.
+
 ## Limits
 
-- Not covered: persistence, restart with data, cluster mode.
+- Torture mode: not covered: persistence, restart with data, cluster mode. The soak mode covers AOF and cluster mode,
+  the jepsen mode covers AOF, restarts, kills and cluster mode.
 - Not sent: the internal MM commands (`MMNEXTID`, `MMOP`, `MMFOLD`, `MVCCXADD`, `MVCCRESTORE`, `LISTOP`,
   `RESTORE-ASKING`). Also not sent: `MIGRATE` and `CLUSTER FLUSHSLOT`, because they need cluster mode or a second
   server.
