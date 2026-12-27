@@ -625,22 +625,30 @@ At the end: a final convergence, `--idle` seconds (60) without load for the GC, 
 memory counter, and the growth check. The slope is a linear fit over the last `--slope-window` seconds after `--warmup`.
 The slope table is information only. It gives no flag, because counters that move with the load also give slopes.
 
-The growth check uses the samples under load after `--warmup`. It compares the mean of the last hour of these samples
-with the mean of the first hour. If these samples span less than 2 hours, it uses the first third and the last third
-of the samples. The check examines these counters of each node: `used_memory`, `mvcc_key_clock_entries`,
-`mvcc_key_elems_entries`, `mm_list_ids`, `mm_ops_entries`, `rreplay_dedupe_entries` and `dbsize`. A counter is a growth
-flag when both of these conditions are true:
+The growth check uses the samples under load after `--warmup`. It examines these counters of each node:
+`used_memory`, `mvcc_key_clock_entries`, `mvcc_key_elems_entries`, `mm_list_ids`, `mm_ops_entries`,
+`rreplay_dedupe_entries` and `dbsize`. It splits the samples into blocks of 10 minutes. If the samples span less than
+2 hours, each block is 1/12 of the span. The check calculates the mean of each block. Block means have less
+correlation than the samples of 60 s. The check fits a least-squares line through the block means against the time in
+hours. It calculates the slope in percent per hour of the first window mean, the standard error of the slope (SE), and
+t = slope / SE. The first window is the first hour. The last window is the last hour. If the samples span less than
+2 hours, the windows are the first third and the last third of the samples. A counter is a growth flag when all of
+these conditions are true:
 
+- The slope is more than `--max-growth-pct-h` percent per hour (0.5).
+- t is `--growth-t` (3) or more. A counter with much noise needs a long soak to get a high t.
 - The mean of the last window is higher than the mean of the first window by more than the limit. The limit is
-  `--max-growth-pct-h` percent (0.5) for each hour between the centers of the two windows. The limit is 2 % minimum.
+  `--max-growth-pct-h` percent for each hour between the centers of the two windows. The limit is 2 % minimum.
   Example: in a 4 h soak, the centers are 2.5 h apart, so the limit is 2 %.
-- The mean of the last window is higher than the maximum of the first window.
 
 A growth flag gives the verdict `CHECK`. Load errors also give `CHECK`. `summary.txt` shows, for each counter of the
-check, the first mean, the first maximum, the last mean, the rise in percent and the mean of each hour (or third).
-`FLAG` marks a growth flag. A counter with a large spread of its samples (for example `mm_ops_entries`, whose first
-hour maximum can be 35 % above its mean) gives a flag only after a large rise. A small leak of such a counter needs a
-longer soak.
+check, the first window mean, the last window mean, the rise in percent, the slope in percent per hour, t and the mean
+of each hour (or third). `FLAG` marks a growth flag.
+
+The noise of a counter sets the smallest leak that the check can find. In the 4 h mesh soak of 2026-12-27,
+`mm_ops_entries` of one node has a sample spread of 26 % of its mean. The SE of its slope is about 2 %/h. A leak of
+5 %/h of this counter gives t = 2.7 and no flag. A leak of 8 %/h gives t = 3.8 and a flag. The SE decreases with the
+span of the samples to the power 1.5. Use a longer soak to find a smaller leak of a counter with much noise.
 
 To do the growth check again on a run directory without a server, use `python3 mmtorture.py tool soakcheck RUN`.
 

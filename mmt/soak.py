@@ -27,7 +27,8 @@ ACKs again) without a merge or a full sync.
 A hard failure (crash, divergence, full sync, no convergence, failover, stuck offset, a link that does not come back
 with a partial resync) stops the soak; the nodes stay up (--keep-on-fail) for a look. At the end: a final convergence,
 an idle GC window, the slope of each memory metric over the last hours (after the warmup, as information), the growth
-check (the mean of the last hour against the first hour after the warmup), summary.json, summary.txt.
+check (a significant trend of the 10 min block means after the warmup and a rise of the last hour against the first
+hour), summary.json, summary.txt.
 One progress line each 30 min.
 """
 import argparse
@@ -71,6 +72,8 @@ SLOPE_FIELDS = ('used_memory', 'used_memory_rss', 'mvcc_key_clock_entries', 'mvc
 GROWTH_FIELDS = ('used_memory', 'mvcc_key_clock_entries', 'mvcc_key_elems_entries', 'mm_list_ids', 'mm_ops_entries',
                  'rreplay_dedupe_entries', 'dbsize')
 GROWTH_MIN_PCT = 2.0
+GROWTH_BLOCK_S = 600
+GROWTH_T_CAP = 999.0
 FAMILIES = {'s': 20000, 'a': 2000, 'r': 2000, 'b': 2000, 'c': 2000, 'f': 500, 'h': 2000, 'hc': 500, 'l': 1000,
             'st': 1000, 'z': 1000, 'x': 500}
 AGG = ('a', 'r', 'b', 'c', 'h', 'l', 'st', 'z', 'x')
@@ -1004,7 +1007,8 @@ class Soak:
         if not ok2:
             raise Fail('convergence after the idle window failed: %s' % why2)
         sl = self.slopes()
-        gc = growth_check(self.history, self.t_start, self.a.warmup, self.a.max_growth_pct_h, list(self.nodes))
+        gc = growth_check(self.history, self.t_start, self.a.warmup, self.a.max_growth_pct_h, list(self.nodes),
+                          self.a.growth_t)
         mem_flags = gc['flags']
         ld = self.load_stats(0)
         res = self.summary(ld)
@@ -1082,33 +1086,71 @@ def growth_buckets(h):
     return 'third', [h[:k], h[k:len(h) - k], h[len(h) - k:]], h[:k], h[len(h) - k:]
 
 
-def growth_check(history, t_start, warmup, max_pct_h, nodes):
-    """Compare the mean of the last hour (or third) of the samples under load after the warmup with the first hour.
-    A GROWTH_FIELDS counter is a flag if its last mean is above the first mean by more than max_pct_h percent for
-    each hour between the centers of the two windows (at least GROWTH_MIN_PCT), and above the first maximum too."""
+def growth_blocks(h):
+    """Split the samples h into blocks of GROWTH_BLOCK_S seconds (1/12 of the span below 2 h). The tail joins the
+    last block. Return the block length in seconds and the blocks."""
+    span = h[-1]['t'] - h[0]['t']
+    blk = GROWTH_BLOCK_S if span >= 7200 else max(span / 12.0, 1.0)
+    nb = max(1, int(span // blk))
+    b = {}
+    for r in h:
+        b.setdefault(min(nb - 1, int((r['t'] - h[0]['t']) // blk)), []).append(r)
+    return blk, [b[k] for k in sorted(b)]
+
+
+def trend(xs, ys):
+    """The least-squares slope of ys against xs, its standard error and t = slope / SE. With no residual, t is
+    GROWTH_T_CAP with the sign of the slope."""
+    n = len(xs)
+    if n < 3:
+        return 0.0, 0.0, 0.0
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if not sxx:
+        return 0.0, 0.0, 0.0
+    sl = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+    ssr = sum((y - my - sl * (x - mx)) ** 2 for x, y in zip(xs, ys))
+    se = (ssr / (n - 2) / sxx) ** 0.5
+    if se <= 1e-12 * max(abs(sl), 1.0):
+        return sl, se, GROWTH_T_CAP if sl > 0 else (-GROWTH_T_CAP if sl < 0 else 0.0)
+    return sl, se, sl / se
+
+
+def growth_check(history, t_start, warmup, max_pct_h, nodes, min_t=3.0):
+    """Check the GROWTH_FIELDS counters of each node on the samples under load after the warmup. Fit a line through
+    the block means against time. A counter is a flag when the slope is above max_pct_h percent per hour of the
+    first window mean, t = slope / SE is at least min_t, and the last window mean is above the first window mean by
+    more than max_pct_h percent for each hour between the window centers (at least GROWTH_MIN_PCT). The windows are
+    the first and the last hour, or the first and the last third below 2 h."""
     h = loaded_after_warmup(history, t_start, warmup)
     res = {'basis': None, 'samples': len(h), 'counters': {}, 'flags': []}
     if len(h) < 10:
         res['note'] = 'too few samples under load after the warmup'
         return res
     basis, buckets, first, last = growth_buckets(h)
+    blk, blocks = growth_blocks(h)
     gap_h = (sum(r['t'] for r in last) / len(last) - sum(r['t'] for r in first) / len(first)) / 3600.0
     limit = max(GROWTH_MIN_PCT, max_pct_h * gap_h)
+    xs = [(sum(r['t'] for r in b) / len(b) - h[0]['t']) / 3600.0 for b in blocks]
     res.update({'basis': basis, 'span_h': (h[-1]['t'] - h[0]['t']) / 3600.0, 'gap_h': gap_h, 'limit_pct': limit,
-                'max_growth_pct_h': max_pct_h})
+                'max_growth_pct_h': max_pct_h, 'min_t': min_t, 'block_s': blk, 'blocks': len(blocks)})
     for n in nodes:
         res['counters'][n] = {}
         for f in GROWTH_FIELDS:
-            def vals(rs):
-                return [num(r['nodes'][n].get(f)) for r in rs]
-            fv, lv = vals(first), vals(last)
-            fm, lm, fmax = sum(fv) / len(fv), sum(lv) / len(lv), max(fv)
-            rise = 100.0 * (lm - fm) / max(abs(fm), 1)
-            flag = rise > limit and lm > fmax
-            res['counters'][n][f] = {'first_mean': fm, 'first_max': fmax, 'last_mean': lm, 'rise_pct': rise,
-                                     'means': [sum(vals(b)) / len(b) for b in buckets if b], 'flag': flag}
+            def mean(rs):
+                return sum(num(r['nodes'][n].get(f)) for r in rs) / len(rs)
+            fm, lm = mean(first), mean(last)
+            base = max(abs(fm), 1)
+            rise = 100.0 * (lm - fm) / base
+            sl, se, t = trend(xs, [mean(b) for b in blocks])
+            spct = 100.0 * sl / base
+            flag = spct > max_pct_h and t >= min_t and rise > limit
+            res['counters'][n][f] = {'first_mean': fm, 'last_mean': lm, 'rise_pct': rise, 'slope_pct_h': spct,
+                                     'se_pct_h': 100.0 * se / base, 't': t,
+                                     'means': [mean(b) for b in buckets if b], 'flag': flag}
             if flag:
-                res['flags'].append('%s %s %+.2f %% in %.1f h (limit %.2f %%)' % (n, f, rise, gap_h, limit))
+                res['flags'].append('%s %s %+.2f %%/h t %.1f, %+.2f %% in %.1f h (limit %.2f %%)' % (
+                    n, f, spct, t, rise, gap_h, limit))
     return res
 
 
@@ -1118,16 +1160,22 @@ def growth_text(g):
         return []
     if not g.get('basis'):
         return ['growth check: %s (%d)' % (g.get('note'), g.get('samples') or 0)]
-    L = ['growth check (%d samples under load after the warmup, %.1f h): mean of the last %s against the first %s, '
-         'flag if the rise is above %.2f %% (%.2f %%/h over %.1f h, at least %.0f %%) and the last mean is above the '
-         'first maximum; %s means:' % (g['samples'], g['span_h'], g['basis'], g['basis'], g['limit_pct'],
-                                       g['max_growth_pct_h'], g['gap_h'], GROWTH_MIN_PCT,
-                                       'hourly' if g['basis'] == 'hour' else 'third')]
+    if 'min_t' not in g:
+        L = ['growth check (%d samples, %.1f h, old format without the trend test; "mmtorture.py tool soakcheck RUN" '
+             'computes it again):' % (g['samples'], g['span_h'])]
+    else:
+        L = ['growth check (%d samples under load after the warmup, %.1f h, %d blocks of %.0f s): flag if the slope '
+             'of the block means is above %.2f %%/h, t >= %.1f, and the last %s mean is above the first %s mean by '
+             'more than %.2f %% (%.1f h apart, at least %.0f %%); %s means:' % (
+                 g['samples'], g['span_h'], g['blocks'], g['block_s'], g['max_growth_pct_h'], g['min_t'],
+                 g['basis'], g['basis'], g['limit_pct'], g['gap_h'], GROWTH_MIN_PCT,
+                 'hourly' if g['basis'] == 'hour' else 'third')]
     for n, fs in g['counters'].items():
         for f, c in fs.items():
-            L.append('  %-4s %-24s first %.0f (max %.0f) last %.0f %+7.2f %%  %s%s' % (
-                n, f, c['first_mean'], c['first_max'], c['last_mean'], c['rise_pct'],
-                ' '.join('%.0f' % m for m in c['means']), '  FLAG' if c['flag'] else ''))
+            tr = ('slope %+6.2f %%/h t %+6.1f' % (c['slope_pct_h'], c['t'])) if 't' in c else 'slope - t -'
+            L.append('  %-4s %-24s first %.0f last %.0f %+7.2f %%  %s  %s%s' % (
+                n, f, c['first_mean'], c['last_mean'], c['rise_pct'], tr, ' '.join('%.0f' % m for m in c['means']),
+                '  FLAG' if c['flag'] else ''))
     return L
 
 
@@ -1190,7 +1238,10 @@ def add_args(p):
     p.add_argument('--warmup', type=int, default=1800)
     p.add_argument('--slope-window', type=int, default=3 * 3600)
     p.add_argument('--max-growth-pct-h', type=float, default=0.5,
-                   help='growth check limit: percent for each hour between the first and the last window (min 2 %%)')
+                   help='growth check: limit of the slope of the block means in percent per hour, and of the rise '
+                        'between the first and the last window for each hour between them (min 2 %%)')
+    p.add_argument('--growth-t', type=float, default=3.0,
+                   help='growth check: minimum t (slope / standard error) of the block means for a flag')
     p.add_argument('--summary-every', type=int, default=1800)
     p.add_argument('--seed', type=int, default=122)
     p.add_argument('--out', default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'runs'))

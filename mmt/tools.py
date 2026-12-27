@@ -70,7 +70,8 @@ def soakcheck(argv):
     old_verdict, old_flags = s.get('verdict'), s.get('growth_flags')
     warmup = cfg.get('warmup', 1800)
     s['slopes'] = soak.slopes(hist, s['start'], warmup, cfg.get('slope_window', 3 * 3600), nodes)
-    s['growth_check'] = soak.growth_check(hist, s['start'], warmup, cfg.get('max_growth_pct_h', 0.5), nodes)
+    s['growth_check'] = soak.growth_check(hist, s['start'], warmup, cfg.get('max_growth_pct_h', 0.5), nodes,
+                                         cfg.get('growth_t', 3.0))
     s['growth_flags'] = s['growth_check']['flags']
     if old_verdict in ('PASS', 'CHECK'):
         bad = s['growth_flags'] or s.get('load_errors') or s.get('conn_errors')
