@@ -621,10 +621,28 @@ The MM link of the `clientkill` event:
   (`replay_last_acked` goes above its value before the kill), and the two nodes do no merge and no full sync (the
   counters of the tick check, `replay_fullsync_requests` of the link).
 
-At the end: a final convergence, `--idle` seconds (60) without load for the GC, a convergence again, and the slope of
-each memory counter (a linear fit over the last `--slope-window` seconds after `--warmup`). A counter that grows more
-than `--max-growth-pct-h` percent per hour (and more than 2 % over the window) is a growth flag: the verdict is `CHECK`.
-Load errors also give `CHECK`.
+At the end: a final convergence, `--idle` seconds (60) without load for the GC, a convergence again, the slope of each
+memory counter, and the growth check. The slope is a linear fit over the last `--slope-window` seconds after `--warmup`.
+The slope table is information only. It gives no flag, because counters that move with the load also give slopes.
+
+The growth check uses the samples under load after `--warmup`. It compares the mean of the last hour of these samples
+with the mean of the first hour. If these samples span less than 2 hours, it uses the first third and the last third
+of the samples. The check examines these counters of each node: `used_memory`, `mvcc_key_clock_entries`,
+`mvcc_key_elems_entries`, `mm_list_ids`, `mm_ops_entries`, `rreplay_dedupe_entries` and `dbsize`. A counter is a growth
+flag when both of these conditions are true:
+
+- The mean of the last window is higher than the mean of the first window by more than the limit. The limit is
+  `--max-growth-pct-h` percent (0.5) for each hour between the centers of the two windows. The limit is 2 % minimum.
+  Example: in a 4 h soak, the centers are 2.5 h apart, so the limit is 2 %.
+- The mean of the last window is higher than the maximum of the first window.
+
+A growth flag gives the verdict `CHECK`. Load errors also give `CHECK`. `summary.txt` shows, for each counter of the
+check, the first mean, the first maximum, the last mean, the rise in percent and the mean of each hour (or third).
+`FLAG` marks a growth flag. A counter with a large spread of its samples (for example `mm_ops_entries`, whose first
+hour maximum can be 35 % above its mean) gives a flag only after a large rise. A small leak of such a counter needs a
+longer soak.
+
+To do the growth check again on a run directory without a server, use `python3 mmtorture.py tool soakcheck RUN`.
 
 Files of the run directory `runs/<time>-soak-<topology>[-<tag>]/`: `summary.json`, `summary.txt`, `events.log` (setup,
 events, link kills, quiesce results, warnings), `samples.jsonl` (INFO fields, latency and DB size of each node, each
@@ -752,6 +770,7 @@ revision of the tree (`-dirty` with changes). The jepsen mode writes it to `conf
 | Tool | What |
 |---|---|
 | `report RUN` | The text summary of a run directory of any mode |
+| `soakcheck RUN` | Soak: the slopes, the growth check and the verdict again from `samples.jsonl` and `summary.json`. It writes no file and needs no server. Exit code: 0 for `PASS`, 1 for another verdict, 2 for a usage error. |
 | `keydiff PORT PORT ...` | The keys whose `DEBUG DIGEST-VALUE` or type differ on local nodes, with the values, the TTLs and `DEBUG MM-KEYINFO` |
 | `opsof RUN KEY [SEED]` | The commands of each soak loader on one key, from the seed again, with the minute of each command |
 | `opsplit --base-port P [--only ops] [--without ops]` | A 3-node mesh with a part of the soak load; divergences and convergence |

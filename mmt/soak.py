@@ -26,7 +26,8 @@ a peer cluster node opened to it; the forward link must connect again and contin
 ACKs again) without a merge or a full sync.
 A hard failure (crash, divergence, full sync, no convergence, failover, stuck offset, a link that does not come back
 with a partial resync) stops the soak; the nodes stay up (--keep-on-fail) for a look. At the end: a final convergence,
-an idle GC window, the slope of each memory metric over the last hours (after the warmup), summary.json, summary.txt.
+an idle GC window, the slope of each memory metric over the last hours (after the warmup, as information), the growth
+check (the mean of the last hour against the first hour after the warmup), summary.json, summary.txt.
 One progress line each 30 min.
 """
 import argparse
@@ -67,6 +68,9 @@ MEM_FIELDS = ('used_memory', 'used_memory_rss', 'mem_fragmentation_ratio', 'mem_
 SLOPE_FIELDS = ('used_memory', 'used_memory_rss', 'mvcc_key_clock_entries', 'mvcc_key_tie_break_entries',
                 'mvcc_key_elems_entries', 'mm_list_ids', 'mm_list_tombstones', 'mm_ops_entries', 'mm_ops_keys',
                 'rreplay_dedupe_entries', 'mm_epoch_tracked', 'dbsize', 'mem_replication_backlog', 'mem_clients_slaves')
+GROWTH_FIELDS = ('used_memory', 'mvcc_key_clock_entries', 'mvcc_key_elems_entries', 'mm_list_ids', 'mm_ops_entries',
+                 'rreplay_dedupe_entries', 'dbsize')
+GROWTH_MIN_PCT = 2.0
 FAMILIES = {'s': 20000, 'a': 2000, 'r': 2000, 'b': 2000, 'c': 2000, 'f': 500, 'h': 2000, 'hc': 500, 'l': 1000,
             'st': 1000, 'z': 1000, 'x': 500}
 AGG = ('a', 'r', 'b', 'c', 'h', 'l', 'st', 'z', 'x')
@@ -948,27 +952,7 @@ class Soak:
                     len(self.warnings)))
 
     def slopes(self):
-        if not self.history:
-            return {}
-        t_end = self.history[-1]['t']
-        t_lo = max(self.t_start + self.a.warmup, t_end - self.a.slope_window)
-        h = [r for r in self.history if r['t'] >= t_lo and r['loaded']]
-        out = {}
-        if len(h) < 10:
-            return out
-        for n in self.nodes:
-            out[n] = {}
-            for f in SLOPE_FIELDS:
-                xs = [(r['t'] - t_lo) / 3600.0 for r in h]
-                ys = [num(r['nodes'][n].get(f)) for r in h]
-                mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
-                sxx = sum((x - mx) ** 2 for x in xs)
-                sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-                sl = sxy / sxx if sxx else 0
-                out[n][f] = {'mean': my, 'slope_per_h': sl, 'pct_per_h': (100 * sl / my) if my else 0,
-                             'first': ys[0], 'last': ys[-1], 'min': min(ys), 'max': max(ys)}
-        out['_window_h'] = (h[-1]['t'] - h[0]['t']) / 3600.0
-        return out
+        return slopes(self.history, self.t_start, self.a.warmup, self.a.slope_window, list(self.nodes))
 
     def event_tick(self):
         """The tick of a period of --event-every ticks that runs the event (2 for the default 5)."""
@@ -1020,18 +1004,12 @@ class Soak:
         if not ok2:
             raise Fail('convergence after the idle window failed: %s' % why2)
         sl = self.slopes()
+        gc = growth_check(self.history, self.t_start, self.a.warmup, self.a.max_growth_pct_h, list(self.nodes))
+        mem_flags = gc['flags']
         ld = self.load_stats(0)
-        mem_flags = []
-        for n, fs in sl.items():
-            if n.startswith('_'):
-                continue
-            for f in ('used_memory', 'mvcc_key_clock_entries', 'mvcc_key_elems_entries', 'mm_list_ids',
-                      'mm_ops_entries', 'rreplay_dedupe_entries', 'dbsize'):
-                s = fs[f]
-                if s['pct_per_h'] > self.a.max_growth_pct_h and s['slope_per_h'] * sl['_window_h'] > 0.02 * s['mean']:
-                    mem_flags.append('%s %s +%.2f %%/h' % (n, f, s['pct_per_h']))
         res = self.summary(ld)
-        res.update({'final': why, 'final_after_idle': why2, 'slopes': sl, 'growth_flags': mem_flags,
+        res.update({'final': why, 'final_after_idle': why2, 'slopes': sl, 'growth_check': gc,
+                    'growth_flags': mem_flags,
                     'idle_sample': {n: {f: idle['nodes'][n].get(f) for f in (
                         'used_memory', 'mvcc_key_clock_entries', 'mvcc_key_elems_entries', 'mm_list_tombstones',
                         'dbsize', 'mm_ops_entries')} for n in idle['nodes']}})
@@ -1060,6 +1038,99 @@ class Soak:
         results.write_summary(self.run, res, report_text(res))
 
 
+def loaded_after_warmup(history, t_start, warmup):
+    """The samples under load from t_start + warmup on."""
+    return [r for r in history if r['loaded'] and r['t'] >= t_start + warmup]
+
+
+def slopes(history, t_start, warmup, window, nodes):
+    """The linear fit of each SLOPE_FIELDS counter of each node over the last window seconds after the warmup."""
+    if not history:
+        return {}
+    t_lo = max(t_start + warmup, history[-1]['t'] - window)
+    h = [r for r in history if r['t'] >= t_lo and r['loaded']]
+    out = {}
+    if len(h) < 10:
+        return out
+    xs = [(r['t'] - t_lo) / 3600.0 for r in h]
+    mx = sum(xs) / len(xs)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    for n in nodes:
+        out[n] = {}
+        for f in SLOPE_FIELDS:
+            ys = [num(r['nodes'][n].get(f)) for r in h]
+            my = sum(ys) / len(ys)
+            sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+            sl = sxy / sxx if sxx else 0
+            out[n][f] = {'mean': my, 'slope_per_h': sl, 'pct_per_h': (100 * sl / my) if my else 0,
+                         'first': ys[0], 'last': ys[-1], 'min': min(ys), 'max': max(ys)}
+    out['_window_h'] = (h[-1]['t'] - h[0]['t']) / 3600.0
+    return out
+
+
+def growth_buckets(h):
+    """Split the samples h into buckets: whole hours from the first sample if h spans 2 h or more, else thirds."""
+    span = h[-1]['t'] - h[0]['t']
+    if span >= 7200:
+        b = {}
+        for r in h:
+            b.setdefault(int((r['t'] - h[0]['t']) // 3600), []).append(r)
+        first = b[0]
+        last = [r for r in h if r['t'] > h[-1]['t'] - 3600]
+        return 'hour', [b[k] for k in sorted(b)], first, last
+    k = len(h) // 3
+    return 'third', [h[:k], h[k:len(h) - k], h[len(h) - k:]], h[:k], h[len(h) - k:]
+
+
+def growth_check(history, t_start, warmup, max_pct_h, nodes):
+    """Compare the mean of the last hour (or third) of the samples under load after the warmup with the first hour.
+    A GROWTH_FIELDS counter is a flag if its last mean is above the first mean by more than max_pct_h percent for
+    each hour between the centers of the two windows (at least GROWTH_MIN_PCT), and above the first maximum too."""
+    h = loaded_after_warmup(history, t_start, warmup)
+    res = {'basis': None, 'samples': len(h), 'counters': {}, 'flags': []}
+    if len(h) < 10:
+        res['note'] = 'too few samples under load after the warmup'
+        return res
+    basis, buckets, first, last = growth_buckets(h)
+    gap_h = (sum(r['t'] for r in last) / len(last) - sum(r['t'] for r in first) / len(first)) / 3600.0
+    limit = max(GROWTH_MIN_PCT, max_pct_h * gap_h)
+    res.update({'basis': basis, 'span_h': (h[-1]['t'] - h[0]['t']) / 3600.0, 'gap_h': gap_h, 'limit_pct': limit,
+                'max_growth_pct_h': max_pct_h})
+    for n in nodes:
+        res['counters'][n] = {}
+        for f in GROWTH_FIELDS:
+            def vals(rs):
+                return [num(r['nodes'][n].get(f)) for r in rs]
+            fv, lv = vals(first), vals(last)
+            fm, lm, fmax = sum(fv) / len(fv), sum(lv) / len(lv), max(fv)
+            rise = 100.0 * (lm - fm) / max(abs(fm), 1)
+            flag = rise > limit and lm > fmax
+            res['counters'][n][f] = {'first_mean': fm, 'first_max': fmax, 'last_mean': lm, 'rise_pct': rise,
+                                     'means': [sum(vals(b)) / len(b) for b in buckets if b], 'flag': flag}
+            if flag:
+                res['flags'].append('%s %s %+.2f %% in %.1f h (limit %.2f %%)' % (n, f, rise, gap_h, limit))
+    return res
+
+
+def growth_text(g):
+    """The lines of the growth check for summary.txt."""
+    if not g:
+        return []
+    if not g.get('basis'):
+        return ['growth check: %s (%d)' % (g.get('note'), g.get('samples') or 0)]
+    L = ['growth check (%d samples under load after the warmup, %.1f h): mean of the last %s against the first %s, '
+         'flag if the rise is above %.2f %% (%.2f %%/h over %.1f h, at least %.0f %%) and the last mean is above the '
+         'first maximum; %s means:' % (g['samples'], g['span_h'], g['basis'], g['basis'], g['limit_pct'],
+                                       g['max_growth_pct_h'], g['gap_h'], GROWTH_MIN_PCT,
+                                       'hourly' if g['basis'] == 'hour' else 'third')]
+    for n, fs in g['counters'].items():
+        for f, c in fs.items():
+            L.append('  %-4s %-24s first %.0f (max %.0f) last %.0f %+7.2f %%  %s%s' % (
+                n, f, c['first_mean'], c['first_max'], c['last_mean'], c['rise_pct'],
+                ' '.join('%.0f' % m for m in c['means']), '  FLAG' if c['flag'] else ''))
+    return L
+
+
 def report_text(s):
     """The text summary of a soak run (summary.txt and 'mmtorture.py report')."""
     q = s.get('quiesce') or []
@@ -1085,6 +1156,7 @@ def report_text(s):
         kinds[k] = kinds.get(k, 0) + 1
     for k, n in sorted(kinds.items(), key=lambda x: -x[1])[:5]:
         L.append('  %4d %s' % (n, k))
+    L.extend(growth_text(s.get('growth_check')))
     agg = {}
     for node, m in (s.get('slopes') or {}).items():
         if not isinstance(m, dict):
@@ -1097,7 +1169,7 @@ def report_text(s):
             a[2] = v['min'] if not a[2] else min(a[2], v['min'])
             a[3] = max(a[3], v['max'])
     if agg:
-        L.append('slopes after warmup (% per h, min..max over nodes; value min..max):')
+        L.append('slopes after warmup, information only (% per h, min..max over nodes; value min..max):')
         for k, (lo, hi, vmin, vmax) in agg.items():
             L.append('  %-28s %+7.2f .. %+7.2f   %s .. %s' % (k, lo, hi, vmin, vmax))
     return '\n'.join(L)
@@ -1117,7 +1189,8 @@ def add_args(p):
     p.add_argument('--idle', type=int, default=60)
     p.add_argument('--warmup', type=int, default=1800)
     p.add_argument('--slope-window', type=int, default=3 * 3600)
-    p.add_argument('--max-growth-pct-h', type=float, default=0.5)
+    p.add_argument('--max-growth-pct-h', type=float, default=0.5,
+                   help='growth check limit: percent for each hour between the first and the last window (min 2 %%)')
     p.add_argument('--summary-every', type=int, default=1800)
     p.add_argument('--seed', type=int, default=122)
     p.add_argument('--out', default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'runs'))

@@ -2,6 +2,7 @@
 """Helpers of the lab runs (mmtorture.py tool <name> ...).
 
   report RUN            the text summary of a run directory of any mode (summary.json)
+  soakcheck RUN         soak: the slopes and the growth check again from samples.jsonl, offline (no server)
   keydiff PORT PORT..   the keys whose DEBUG DIGEST-VALUE, type or TTL differ on local nodes, with the values
   opsof RUN KEY [SEED]  the commands of each soak loader on one key (the stream again from the seed)
   opsplit               a 3-node mesh with a part of the soak load (--only, --without); divergences, convergence
@@ -45,6 +46,38 @@ def report(argv):
         txt = os.path.join(run, 'summary.txt')
         print(open(txt).read() if os.path.exists(txt) else json.dumps(s, indent=1)[:4000])
     return 0
+
+
+def soakcheck(argv):
+    """Compute the slopes, the growth check and the verdict of a soak run directory again from samples.jsonl and
+    print the text summary. Return 0 for PASS, else 1. Write nothing."""
+    if len(argv) != 1:
+        print('usage: mmtorture.py tool soakcheck RUN')
+        return 2
+    run = argv[0]
+    s = json.load(open(os.path.join(run, 'summary.json')))
+    cfg = s.get('config') or {}
+    hist = []
+    for ln in open(os.path.join(run, 'samples.jsonl')):
+        try:
+            hist.append(json.loads(ln))
+        except ValueError:
+            pass
+    if not hist or not s.get('start'):
+        print('no samples or no start time in %s' % run)
+        return 2
+    nodes = list(hist[0]['nodes'])
+    old_verdict, old_flags = s.get('verdict'), s.get('growth_flags')
+    warmup = cfg.get('warmup', 1800)
+    s['slopes'] = soak.slopes(hist, s['start'], warmup, cfg.get('slope_window', 3 * 3600), nodes)
+    s['growth_check'] = soak.growth_check(hist, s['start'], warmup, cfg.get('max_growth_pct_h', 0.5), nodes)
+    s['growth_flags'] = s['growth_check']['flags']
+    if old_verdict in ('PASS', 'CHECK'):
+        bad = s['growth_flags'] or s.get('load_errors') or s.get('conn_errors')
+        s['verdict'] = 'CHECK' if bad else 'PASS'
+    print(soak.report_text(s))
+    print('saved verdict %s, saved growth flags %s' % (old_verdict, old_flags))
+    return 0 if s.get('verdict') == 'PASS' else 1
 
 
 def scan(c):
@@ -447,8 +480,9 @@ def wantable(argv):
     return 0
 
 
-TOOLS = {'report': report, 'keydiff': keydiff, 'opsof': opsof, 'opsplit': opsplit, 'ttlwatch': ttlwatch,
-         'edgettl': edgettl, 'opttl': opttl, 'aofgrep': aofgrep, 'holds': holds, 'wantable': wantable}
+TOOLS = {'report': report, 'soakcheck': soakcheck, 'keydiff': keydiff, 'opsof': opsof, 'opsplit': opsplit,
+         'ttlwatch': ttlwatch, 'edgettl': edgettl, 'opttl': opttl, 'aofgrep': aofgrep, 'holds': holds,
+         'wantable': wantable}
 
 
 def main(argv):
