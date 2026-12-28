@@ -646,6 +646,8 @@ takes one sample of each node and examines these INFO fields:
 | `mvcc_key_clock_entries` | `dbsize` or less |
 | `mvcc_key_tie_break_entries` | `dbsize` or less |
 
+`dbsize` is the number of keys in all DBs, from the `dbN` lines of `INFO keyspace`.
+
 A value above its limit is a residue. The GC can need a full pass to remove an entry. Thus, if a residue stays, the
 soak waits `--idle` seconds again and takes a new sample, 2 times maximum. A residue in the last sample is an idle
 residue flag. A field that a node does not have is not examined. In the soaks of 2026-12-27 (mesh and cluster), all

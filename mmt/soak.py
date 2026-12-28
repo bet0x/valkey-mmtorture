@@ -86,6 +86,16 @@ AGG = ('a', 'r', 'b', 'c', 'h', 'l', 'st', 'z', 'x')
 EVENT_KINDS = ('bgsave', 'bgrewriteaof', 'clientkill')
 
 
+def keyspace_keys(info):
+    """Return the number of keys in all DBs, from the dbN lines of INFO keyspace (DBSIZE counts db 0 only)."""
+    total = 0
+    for k, v in info.items():
+        if k.startswith('db') and k[2:].isdigit():
+            for part in v.split(','):
+                if part.startswith('keys='):
+                    total += int(part[5:])
+    return total
+
 class Gen:
     """Mixed workload on the keys of FAMILIES (each family has one data type, so no WRONGTYPE). only: a set of op
     names (the tools use it to run a part of the load)."""
@@ -714,7 +724,7 @@ class Soak:
             try:
                 info = n.info()
                 lat = n.cmd('LATENCY', 'LATEST')
-                dbsize = n.cmd('DBSIZE')
+                dbsize = keyspace_keys(info)
             except (OSError, ConnectionError) as e:
                 raise Fail('%s: no answer: %s' % (n.name, e))
             self.check_logs(n.name, n.new_log())
