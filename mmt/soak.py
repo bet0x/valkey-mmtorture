@@ -7,8 +7,8 @@
                       (multi-master-peers). A primaries BASE..BASE+2, A replicas BASE+3..BASE+5, B primaries
                       BASE+10..BASE+12, B replicas BASE+13..BASE+15. Cluster bus = port + 10000. a2 has appendonly yes.
 
-Load: one process for each primary, RATE ops/s in pipelines of DEPTH, a mixed workload on keys that all primaries
-share (mesh: the same keys on all nodes; cluster: the same keys on a_i and b_i, the owners of the same slots), so LWW
+Load: LOADERS processes for each primary (default 1), RATE ops/s for each primary in pipelines of DEPTH, a mixed
+workload on keys that all primaries share (mesh: the same keys on all nodes; cluster: the same keys on a_i and b_i, the owners of the same slots), so LWW
 conflicts happen. A probe connection sends one SET each 100 ms and measures its round trip.
 Each 60 s (one tick): a sample of each node (INFO, LATENCY LATEST, new log lines) to samples.jsonl, and the checks:
   - each node answers, its process runs, no crash text in its log
@@ -61,7 +61,8 @@ MEM_FIELDS = ('used_memory', 'used_memory_rss', 'mem_fragmentation_ratio', 'mem_
               'mm_ops_entries', 'rreplay_dedupe_entries', 'mm_pending_frames', 'upstream_runtime_replay_backlog',
               'upstream_runtime_replay_pending_frames', 'mm_repair_queue', 'mm_ref_waiting', 'mm_stream_last_ids',
               'mm_stream_group_clocks', 'mm_epoch_tracked', 'mm_epoch_keys', 'mm_epoch_windows', 'mvcc_gc_busy',
-              'mm_flow_lag', 'mm_flow_holds', 'mm_divergence_detected', 'mm_status', 'master_repl_offset',
+              'mm_flow_lag', 'mm_flow_holds', 'mm_flow_hold_ms', 'mm_flow_link_lag_ms', 'mm_flow_stalls',
+              'mm_flow_postponed', 'mm_divergence_detected', 'mm_status', 'master_repl_offset',
               'slave_repl_offset', 'sync_full', 'sync_partial_ok', 'sync_partial_err', 'role', 'aof_rewrites',
               'rdb_bgsave_in_progress', 'rdb_last_bgsave_status', 'aof_last_bgrewrite_status', 'total_commands_processed',
               'mm_digest', 'connected_slaves', 'master_link_status', 'mm_link_turn_max_us', 'mm_link_iteration_max_us',
@@ -329,6 +330,7 @@ def loader_main(node, port, keys, rate, depth, seed, cluster, out_path, stop, pa
                 with lock:
                     rec = {'t': now, 'node': node, 'ops': st['ops'], 'errors': st['errors'],
                            'conn_errors': st['conn_errors'], 'batches': len(st['batch']),
+                           'secs': now - last_flush, 'wait_s': sum(st['batch']) / 1000,
                            'batch_p50': pct(st['batch'], 0.5), 'batch_p99': pct(st['batch'], 0.99),
                            'batch_max': max(st['batch']) if st['batch'] else 0, 'probes': len(st['probe']),
                            'probe_p50': pct(st['probe'], 0.5), 'probe_p99': pct(st['probe'], 0.99),
@@ -674,15 +676,18 @@ class Soak:
         self.pause_ev = mp.Event()
         self.paused = {}
         for i, p in enumerate(self.primaries):
-            v = mp.Value('i', 0)
-            pr = mp.Process(target=loader_main, args=(p, self.nodes[p].port, keys[p], self.a.rate, self.a.depth,
-                                                      self.a.seed + i * 1000, self.topo == 'cluster',
-                                                      os.path.join(self.run, 'load-%s.jsonl' % p), self.stop_ev,
-                                                      self.pause_ev, v), daemon=True)
-            pr.start()
-            self.procs.append(pr)
-            self.paused[p] = v
-        self.ev('load started: %d loaders, %d ops/s each, depth %d' % (len(self.procs), self.a.rate, self.a.depth))
+            for k in range(self.a.loaders):
+                v = mp.Value('i', 0)
+                pr = mp.Process(target=loader_main, args=(p, self.nodes[p].port, keys[p],
+                                                          self.a.rate / self.a.loaders, self.a.depth,
+                                                          self.a.seed + i * 1000 + k * 10, self.topo == 'cluster',
+                                                          os.path.join(self.run, 'load-%s.jsonl' % p), self.stop_ev,
+                                                          self.pause_ev, v), daemon=True)
+                pr.start()
+                self.procs.append(pr)
+                self.paused[p, k] = v
+        self.ev('load started: %d loaders, %d ops/s for each primary, depth %d' % (len(self.procs), self.a.rate,
+                                                                                   self.a.depth))
 
     def pause_load(self):
         self.pause_ev.set()
@@ -1319,6 +1324,7 @@ def add_args(p):
     p.add_argument('--base-port', type=int, required=True)
     p.add_argument('--duration', type=int, default=900)
     p.add_argument('--rate', type=int, default=3000, help='ops/s for each primary')
+    p.add_argument('--loaders', type=int, default=1, help='load processes for each primary, they share RATE')
     p.add_argument('--depth', type=int, default=10)
     p.add_argument('--quiesce', type=int, default=5, help='ticks of 60 s between two convergence checks')
     p.add_argument('--qtimeout', type=int, default=120)

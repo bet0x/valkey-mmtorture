@@ -581,8 +581,9 @@ Topologies:
 | `mesh` | n1, n2, n3: a closed 3-node MM mesh (`REPLICAOF ADD`), ports BASE to BASE+2. r1: a plain replica of n1, port BASE+3. n2 has `appendonly yes`. |
 | `cluster` | Two MM clusters A and B, 3 shards each with 1 replica each, linked as peer clusters (`multi-master-peers`). A primaries BASE to BASE+2, A replicas BASE+3 to BASE+5, B primaries BASE+10 to BASE+12, B replicas BASE+13 to BASE+15. The cluster bus is the port + 10000. a2 has `appendonly yes`. |
 
-Load: one process for each primary, `--rate` ops/s (default 3000) in pipelines of `--depth` (10). The mix: GET, SET,
-SET EX, EXPIRE, PERSIST, DEL, APPEND, SETRANGE, SETBIT, INCR, INCRBY, DECR, INCRBYFLOAT, HSET, HDEL, HINCRBY, LPUSH,
+Load: `--loaders` processes for each primary (default 1), `--rate` ops/s for each primary (default 3000) in pipelines of
+`--depth` (10). The loaders of a primary share the rate: use more for a high rate, about 5000 ops/s for each loader. The
+mix: GET, SET, SET EX, EXPIRE, PERSIST, DEL, APPEND, SETRANGE, SETBIT, INCR, INCRBY, DECR, INCRBYFLOAT, HSET, HDEL, HINCRBY, LPUSH,
 RPUSH, LPOP, RPOP, LTRIM, SADD, SREM, ZADD, ZINCRBY, ZREM, XADD, XTRIM, DEL and EXPIRE of collections, MSET (mesh
 only). 20000 string keys, 2000 hashes, 1000 lists, 1000 sets, 1000 zsets, 500 streams. All primaries write the same
 keys (cluster: a_i and b_i, the owners of the same slots), so LWW conflicts occur. A probe connection of each primary
