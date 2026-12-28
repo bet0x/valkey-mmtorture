@@ -621,9 +621,40 @@ The MM link of the `clientkill` event:
   (`replay_last_acked` goes above its value before the kill), and the two nodes do no merge and no full sync (the
   counters of the tick check, `replay_fullsync_requests` of the link).
 
-At the end: a final convergence, `--idle` seconds (60) without load for the GC, a convergence again, the slope of each
-memory counter, and the growth check. The slope is a linear fit over the last `--slope-window` seconds after `--warmup`.
-The slope table is information only. It gives no flag, because counters that move with the load also give slopes.
+At the end: a final convergence, the idle drain check, a convergence again, the slope of each memory counter, and the
+growth check. The slope is a linear fit over the last `--slope-window` seconds after `--warmup`. The slope table is
+information only. It gives no flag, because counters that move with the load also give slopes.
+
+Two checks find leaks:
+
+- The growth check finds leaks of steady counters (memory, key clocks) during the run.
+- The idle drain check finds leaks of the GC structures at the end of the run.
+
+The idle drain check finds a slow leak of a noisy counter under load (for example `mm_ops_entries`). The growth check
+does not find it.
+
+The idle drain check: the soak stops the load, the nodes converge, and the soak waits `--idle` seconds (60). Then it
+takes one sample of each node and examines these INFO fields:
+
+| Field | Limit after the idle window |
+|---|---|
+| `mm_ops_entries` | 0 |
+| `mm_ops_keys` | 0 |
+| `mvcc_key_elems_entries` | 0 |
+| `mm_list_tombstones` | 0 |
+| `mm_pending_frames` | 0 |
+| `mvcc_key_clock_entries` | `dbsize` or less |
+| `mvcc_key_tie_break_entries` | `dbsize` or less |
+
+A value above its limit is a residue. The GC can need a full pass to remove an entry. Thus, if a residue stays, the
+soak waits `--idle` seconds again and takes a new sample, 2 times maximum. A residue in the last sample is an idle
+residue flag. A field that a node does not have is not examined. In the soaks of 2026-12-27 (mesh and cluster), all
+these counters are 0 on all nodes after the idle window, and the key clock counters are less than `dbsize`. Thus a
+leak of these structures leaves a residue, and the noise under load has no effect on the check.
+
+An idle residue flag gives the verdict `CHECK`. `summary.txt`, `summary.json` (`idle_check`, `idle_flags`,
+`idle_sample`) and the END progress line show the node, the field and the value of each residue. `events.log` shows
+the residue of each idle window.
 
 The growth check uses the samples under load after `--warmup`. It examines these counters of each node:
 `used_memory`, `mvcc_key_clock_entries`, `mvcc_key_elems_entries`, `mm_list_ids`, `mm_ops_entries`,
@@ -641,16 +672,21 @@ these conditions are true:
   `--max-growth-pct-h` percent for each hour between the centers of the two windows. The limit is 2 % minimum.
   Example: in a 4 h soak, the centers are 2.5 h apart, so the limit is 2 %.
 
-A growth flag gives the verdict `CHECK`. Load errors also give `CHECK`. `summary.txt` shows, for each counter of the
-check, the first window mean, the last window mean, the rise in percent, the slope in percent per hour, t and the mean
-of each hour (or third). `FLAG` marks a growth flag.
+A growth flag gives the verdict `CHECK`. An idle residue flag and load errors also give `CHECK`. `summary.txt` shows,
+for each counter of the check, the first window mean, the last window mean, the rise in percent, the slope in percent
+per hour, t and the mean of each hour (or third). `FLAG` marks a growth flag.
 
 The noise of a counter sets the smallest leak that the check can find. In the 4 h mesh soak of 2026-12-27,
 `mm_ops_entries` of one node has a sample spread of 26 % of its mean. The SE of its slope is about 2 %/h. A leak of
 5 %/h of this counter gives t = 2.7 and no flag. A leak of 8 %/h gives t = 3.8 and a flag. The SE decreases with the
-span of the samples to the power 1.5. Use a longer soak to find a smaller leak of a counter with much noise.
+span of the samples to the power 1.5. The idle drain check finds a leak of the GC counters at the end of the run,
+whatever the noise under load. Use a longer soak to find a smaller leak of a noisy counter that the idle drain check
+does not examine.
 
-To do the growth check again on a run directory without a server, use `python3 mmtorture.py tool soakcheck RUN`.
+To do the growth check and the idle drain check again on a run directory without a server, use
+`python3 mmtorture.py tool soakcheck RUN`. It examines the `idle_sample` of `summary.json`. A summary of an older
+version does not have all the fields. The tool examines the fields that it has and lists the fields that are not
+there.
 
 Files of the run directory `runs/<time>-soak-<topology>[-<tag>]/`: `summary.json`, `summary.txt`, `events.log` (setup,
 events, link kills, quiesce results, warnings), `samples.jsonl` (INFO fields, latency and DB size of each node, each
@@ -778,7 +814,7 @@ revision of the tree (`-dirty` with changes). The jepsen mode writes it to `conf
 | Tool | What |
 |---|---|
 | `report RUN` | The text summary of a run directory of any mode |
-| `soakcheck RUN` | Soak: the slopes, the growth check and the verdict again from `samples.jsonl` and `summary.json`. It writes no file and needs no server. Exit code: 0 for `PASS`, 1 for another verdict, 2 for a usage error. |
+| `soakcheck RUN` | Soak: the slopes, the growth check, the idle drain check and the verdict again from `samples.jsonl` and `summary.json`. It writes no file and needs no server. Exit code: 0 for `PASS`, 1 for another verdict, 2 for a usage error. |
 | `keydiff PORT PORT ...` | The keys whose `DEBUG DIGEST-VALUE` or type differ on local nodes, with the values, the TTLs and `DEBUG MM-KEYINFO` |
 | `opsof RUN KEY [SEED]` | The commands of each soak loader on one key, from the seed again, with the minute of each command |
 | `opsplit --base-port P [--only ops] [--without ops]` | A 3-node mesh with a part of the soak load; divergences and convergence |

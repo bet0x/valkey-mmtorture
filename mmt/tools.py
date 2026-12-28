@@ -2,7 +2,7 @@
 """Helpers of the lab runs (mmtorture.py tool <name> ...).
 
   report RUN            the text summary of a run directory of any mode (summary.json)
-  soakcheck RUN         soak: the slopes and the growth check again from samples.jsonl, offline (no server)
+  soakcheck RUN         soak: the slopes, the growth check and the idle drain check again, offline (no server)
   keydiff PORT PORT..   the keys whose DEBUG DIGEST-VALUE, type or TTL differ on local nodes, with the values
   opsof RUN KEY [SEED]  the commands of each soak loader on one key (the stream again from the seed)
   opsplit               a 3-node mesh with a part of the soak load (--only, --without); divergences, convergence
@@ -49,8 +49,9 @@ def report(argv):
 
 
 def soakcheck(argv):
-    """Compute the slopes, the growth check and the verdict of a soak run directory again from samples.jsonl and
-    print the text summary. Return 0 for PASS, else 1. Write nothing."""
+    """Compute the slopes, the growth check (from samples.jsonl), the idle drain check (from the idle_sample of
+    summary.json, with the fields it has) and the verdict of a soak run directory again and print the text summary.
+    Return 0 for PASS, else 1. Write nothing."""
     if len(argv) != 1:
         print('usage: mmtorture.py tool soakcheck RUN')
         return 2
@@ -67,17 +68,22 @@ def soakcheck(argv):
         print('no samples or no start time in %s' % run)
         return 2
     nodes = list(hist[0]['nodes'])
-    old_verdict, old_flags = s.get('verdict'), s.get('growth_flags')
+    old_verdict, old_flags, old_idle = s.get('verdict'), s.get('growth_flags'), s.get('idle_flags')
     warmup = cfg.get('warmup', 1800)
     s['slopes'] = soak.slopes(hist, s['start'], warmup, cfg.get('slope_window', 3 * 3600), nodes)
     s['growth_check'] = soak.growth_check(hist, s['start'], warmup, cfg.get('max_growth_pct_h', 0.5), nodes,
                                          cfg.get('growth_t', 3.0))
     s['growth_flags'] = s['growth_check']['flags']
+    if s.get('idle_sample'):
+        ic = soak.idle_check(s['idle_sample'])
+        saved = s.get('idle_check') or {}
+        ic.update({k: saved[k] for k in ('samples', 'residue_counts', 'idle_s') if k in saved})
+        s['idle_check'], s['idle_flags'] = ic, ic['flags']
     if old_verdict in ('PASS', 'CHECK'):
-        bad = s['growth_flags'] or s.get('load_errors') or s.get('conn_errors')
+        bad = s['growth_flags'] or s.get('idle_flags') or s.get('load_errors') or s.get('conn_errors')
         s['verdict'] = 'CHECK' if bad else 'PASS'
     print(soak.report_text(s))
-    print('saved verdict %s, saved growth flags %s' % (old_verdict, old_flags))
+    print('saved verdict %s, saved growth flags %s, saved idle residue %s' % (old_verdict, old_flags, old_idle))
     return 0 if s.get('verdict') == 'PASS' else 1
 
 

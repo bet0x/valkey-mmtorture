@@ -26,9 +26,11 @@ a peer cluster node opened to it; the forward link must connect again and contin
 ACKs again) without a merge or a full sync.
 A hard failure (crash, divergence, full sync, no convergence, failover, stuck offset, a link that does not come back
 with a partial resync) stops the soak; the nodes stay up (--keep-on-fail) for a look. At the end: a final convergence,
-an idle GC window, the slope of each memory metric over the last hours (after the warmup, as information), the growth
-check (a significant trend of the 10 min block means after the warmup and a rise of the last hour against the first
-hour), summary.json, summary.txt.
+an idle GC window and the idle drain check (the GC counters of each node are 0 and the key clock maps are not larger
+than the DB, else up to IDLE_RETRIES more idle windows; a residue that stays is an idle residue flag), the slope of
+each memory metric over the last hours (after the warmup, as information), the growth check (a significant trend of
+the 10 min block means after the warmup and a rise of the last hour against the first hour), summary.json,
+summary.txt.
 One progress line each 30 min.
 """
 import argparse
@@ -72,6 +74,10 @@ SLOPE_FIELDS = ('used_memory', 'used_memory_rss', 'mvcc_key_clock_entries', 'mvc
 GROWTH_FIELDS = ('used_memory', 'mvcc_key_clock_entries', 'mvcc_key_elems_entries', 'mm_list_ids', 'mm_ops_entries',
                  'rreplay_dedupe_entries', 'dbsize')
 GROWTH_MIN_PCT = 2.0
+IDLE_ZERO_FIELDS = ('mm_ops_entries', 'mm_ops_keys', 'mvcc_key_elems_entries', 'mm_list_tombstones',
+                    'mm_pending_frames')
+IDLE_DBSIZE_FIELDS = ('mvcc_key_clock_entries', 'mvcc_key_tie_break_entries')
+IDLE_RETRIES = 2
 GROWTH_BLOCK_S = 600
 GROWTH_T_CAP = 999.0
 FAMILIES = {'s': 20000, 'a': 2000, 'r': 2000, 'b': 2000, 'c': 2000, 'f': 500, 'h': 2000, 'hc': 500, 'l': 1000,
@@ -999,10 +1005,7 @@ class Soak:
         self.ev('final convergence: %s in %.1f s: %s' % (ok, el, why))
         if not ok:
             raise Fail('final convergence failed: %s' % why)
-        self.ev('idle %d s for the GC' % self.a.idle)
-        time.sleep(self.a.idle)
-        self.tick += 1
-        idle = self.sample(False)
+        idc = idle_drain(self.idle_sample, time.sleep, self.a.idle, IDLE_RETRIES, self.ev)
         ok2, el2, why2 = self.converge(60)
         if not ok2:
             raise Fail('convergence after the idle window failed: %s' % why2)
@@ -1010,24 +1013,31 @@ class Soak:
         gc = growth_check(self.history, self.t_start, self.a.warmup, self.a.max_growth_pct_h, list(self.nodes),
                           self.a.growth_t)
         mem_flags = gc['flags']
+        idle_flags = idc['flags']
         ld = self.load_stats(0)
         res = self.summary(ld)
         res.update({'final': why, 'final_after_idle': why2, 'slopes': sl, 'growth_check': gc,
-                    'growth_flags': mem_flags,
-                    'idle_sample': {n: {f: idle['nodes'][n].get(f) for f in (
-                        'used_memory', 'mvcc_key_clock_entries', 'mvcc_key_elems_entries', 'mm_list_tombstones',
-                        'dbsize', 'mm_ops_entries')} for n in idle['nodes']}})
-        res['verdict'] = 'PASS' if not mem_flags and not ld['errors'] and not ld['conn_errors'] else 'CHECK'
+                    'growth_flags': mem_flags, 'idle_check': {k: v for k, v in idc.items() if k != 'sample'},
+                    'idle_flags': idle_flags, 'idle_sample': idle_fields(idc['sample'])})
+        bad = mem_flags or idle_flags or ld['errors'] or ld['conn_errors']
+        res['verdict'] = 'CHECK' if bad else 'PASS'
         self.write(res)
         line = self.summary_line(last_sum)
         progress(line)
         progress('%s soak END %s: %d s, %.1fM ops, %d quiesce checks ok, %d link kills with a partial resync, '
-                 'final digests %s, growth flags %s, load errors %d, warnings %d, max latency event %s ms' % (
+                 'final digests %s, growth flags %s, idle residue %s, load errors %d, warnings %d, '
+                 'max latency event %s ms' % (
                      self.topo, res['verdict'], res['duration_s'], ld['ops'] / 1e6, len(self.quiesce),
-                     len(self.link_kills), why2[:120], mem_flags or 'none', sum(ld['errors'].values()),
+                     len(self.link_kills), why2[:120], mem_flags or 'none', idle_flags or 'none',
+                     sum(ld['errors'].values()),
                      len(self.warnings), max(self.lat_max.values() or [0])))
         self.ev('END %s' % res['verdict'])
         return res
+
+    def idle_sample(self):
+        """One sample without load after an idle window. Return the rows of the nodes."""
+        self.tick += 1
+        return self.sample(False)['nodes']
 
     def summary(self, ld):
         dur = round(time.time() - self.t_start) if self.t_start else 0
@@ -1154,6 +1164,72 @@ def growth_check(history, t_start, warmup, max_pct_h, nodes, min_t=3.0):
     return res
 
 
+def idle_fields(nodes):
+    """The fields of the idle sample that summary.json keeps for each node."""
+    keep = ('used_memory', 'dbsize') + IDLE_ZERO_FIELDS + IDLE_DBSIZE_FIELDS
+    return {n: {f: row.get(f) for f in keep} for n, row in nodes.items()}
+
+
+def idle_check(nodes):
+    """Check the idle sample of each node: the IDLE_ZERO_FIELDS counters must be 0 and the IDLE_DBSIZE_FIELDS counters
+    must not be above dbsize. A field that a node does not have is not checked. Return the checked fields, the fields
+    that no node has, the residue entries and the flag lines."""
+    fields = IDLE_ZERO_FIELDS + IDLE_DBSIZE_FIELDS
+    have = [f for f in fields if any(row.get(f) is not None for row in nodes.values())]
+    residue = []
+    for n, row in nodes.items():
+        for f in have:
+            v = row.get(f)
+            if v is None:
+                continue
+            if f in IDLE_ZERO_FIELDS:
+                if num(v) != 0:
+                    residue.append({'node': n, 'field': f, 'value': num(v), 'limit': 0})
+            elif row.get('dbsize') is not None and num(v) > num(row['dbsize']):
+                residue.append({'node': n, 'field': f, 'value': num(v), 'limit': num(row['dbsize'])})
+    flags = ['%s %s %d (%s)' % (r['node'], r['field'], r['value'],
+                                'limit 0' if r['field'] in IDLE_ZERO_FIELDS else '> dbsize %d' % r['limit'])
+             for r in residue]
+    return {'fields': have, 'missing': [f for f in fields if f not in have], 'residue': residue, 'flags': flags}
+
+
+def idle_drain(sample, sleep, idle, retries=IDLE_RETRIES, log=None):
+    """Wait idle seconds, take a sample with sample() (rows of the nodes) and check it with idle_check(). While a
+    residue stays, do this again up to retries more times, because the GC can need a full pass. Return the last check,
+    with the number of samples, the residue count of each sample and the last sample."""
+    counts = []
+    for i in range(1 + retries):
+        if log:
+            log('idle %d s for the GC (window %d of at most %d)' % (idle, i + 1, 1 + retries))
+        sleep(idle)
+        nodes = sample()
+        chk = idle_check(nodes)
+        counts.append(len(chk['residue']))
+        if log:
+            log('idle drain window %d: residue %s' % (i + 1, chk['flags'] or 'none'))
+        if not chk['residue']:
+            break
+    chk.update({'samples': len(counts), 'residue_counts': counts, 'idle_s': idle, 'sample': nodes})
+    return chk
+
+
+def idle_text(s):
+    """The lines of the idle drain check of the summary s for summary.txt."""
+    c = s.get('idle_check')
+    if not c:
+        if s.get('idle_sample'):
+            return ['idle drain check: old format without the check ("mmtorture.py tool soakcheck RUN" computes it)']
+        return ['idle drain check: no idle sample'] if s.get('verdict') in ('PASS', 'CHECK') else []
+    head = 'idle drain check (%s%s): %s' % (
+        'after %d idle windows, ' % c['samples'] if c.get('samples') else '', ', '.join(c['fields']) or 'no field',
+        'residue' if c['flags'] else 'no residue')
+    L = [head]
+    if c.get('missing'):
+        L.append('  not in the idle sample: %s' % ', '.join(c['missing']))
+    L.extend('  %s  IDLE RESIDUE' % x for x in c['flags'])
+    return L
+
+
 def growth_text(g):
     """The lines of the growth check for summary.txt."""
     if not g:
@@ -1197,13 +1273,15 @@ def report_text(s):
         s.get('load_errors'), s.get('conn_errors'), s.get('batch_p99_max_ms') or 0, s.get('probe_p99_max_ms') or 0,
         s.get('client_max_ms') or 0))
     L.append('latency max %s' % s.get('latency_max_ms'))
-    L.append('warnings %d, growth flags %s' % (len(s.get('warnings') or []), s.get('growth_flags')))
+    L.append('warnings %d, growth flags %s, idle residue %s' % (len(s.get('warnings') or []), s.get('growth_flags'),
+                                                               s.get('idle_flags')))
     kinds = {}
     for w in s.get('warnings') or []:
         k = re.sub(r'[0-9.]+', '#', w.split('#', 1)[-1])[:70]
         kinds[k] = kinds.get(k, 0) + 1
     for k, n in sorted(kinds.items(), key=lambda x: -x[1])[:5]:
         L.append('  %4d %s' % (n, k))
+    L.extend(idle_text(s))
     L.extend(growth_text(s.get('growth_check')))
     agg = {}
     for node, m in (s.get('slopes') or {}).items():
@@ -1234,7 +1312,9 @@ def add_args(p):
     p.add_argument('--depth', type=int, default=10)
     p.add_argument('--quiesce', type=int, default=5, help='ticks of 60 s between two convergence checks')
     p.add_argument('--qtimeout', type=int, default=120)
-    p.add_argument('--idle', type=int, default=60)
+    p.add_argument('--idle', type=int, default=60,
+                   help='seconds without load at the end before the idle drain check (up to %d more windows while a '
+                        'GC counter has a residue)' % IDLE_RETRIES)
     p.add_argument('--warmup', type=int, default=1800)
     p.add_argument('--slope-window', type=int, default=3 * 3600)
     p.add_argument('--max-growth-pct-h', type=float, default=0.5,
@@ -1331,6 +1411,7 @@ def run(a, port_min, port_max):
             'topology': a.topology, 'tag': a.tag, 'ops': res.get('ops'), 'fail': res.get('fail'),
             'quiesce_ok': sum(1 for x in res.get('quiesce') or [] if x['ok']), 'quiesce': len(res.get('quiesce') or []),
             'link_kills': len(res.get('link_kills') or []), 'growth_flags': res.get('growth_flags'),
+            'idle_flags': res.get('idle_flags'),
             'load_errors': sum((res.get('load_errors') or {}).values()), 'warnings': len(res.get('warnings') or [])})
         print(report_text(res))
     return code
