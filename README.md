@@ -36,7 +36,7 @@ The harness uses only the Python 3 standard library. It has its own RESP2 client
 ## Requirements
 
 - Python 3.8 or later on Linux.
-- A build of Valkey with multi-master support: [bet0x/valkey](https://github.com/bet0x/valkey), branch `unstable`.
+- A build of Valkey with multi-master support: [bet0x/valkey-multimaster](https://github.com/bet0x/valkey-multimaster), branch `unstable`.
   Upstream Valkey does not have multi-master.
 - Free local ports. The default range of the local modes is 7801 to 7899.
 - `jepsen` and `wan`: Docker, and the lab image (see [Lab image](#lab-image)). The containers get `--cap-add
