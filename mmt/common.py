@@ -3,6 +3,7 @@
 import os
 import select
 import socket
+import ssl
 import subprocess
 import time
 
@@ -14,18 +15,54 @@ class RErr(str):
     """An error reply from the server."""
 
 
+class AuthError(ConnectionError):
+    """The server refused the user or the password. The text never has the password."""
+
+
+def tls_context(ca, cert=None, key=None, verify_host=False):
+    """Return the TLS context of a client: the server must have a certificate of the CA file ca, and the client sends
+    cert and key (if given). With verify_host, the certificate must also have the host name or the IP address."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = bool(verify_host)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_verify_locations(cafile=ca)
+    if cert:
+        ctx.load_cert_chain(cert, key)
+    return ctx
+
+
 class Conn:
     """Minimal RESP2 client with pipelining. connect_timeout is the timeout of the TCP connect, timeout the timeout of
     each read. With on_wait, a read waits in steps of WAIT_STEP seconds and calls on_wait(seconds waited) after each
-    step without data; on_wait can stop the wait with an exception."""
+    step without data; on_wait can stop the wait with an exception. tls is an ssl.SSLContext (see tls_context) or None.
+    auth is a (user, password) pair or None; an empty user is the default user. A refused AUTH raises AuthError."""
 
-    def __init__(self, host, port, timeout=30.0, on_wait=None, connect_timeout=5.0):
-        self.s = socket.create_connection((host, port), timeout=connect_timeout)
-        self.s.settimeout(timeout)
-        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    def __init__(self, host, port, timeout=30.0, on_wait=None, connect_timeout=5.0, tls=None, auth=None):
         self.buf = bytearray()
         self.p = 0
+        self.on_wait = None
+        self.s = socket.create_connection((host, port), timeout=connect_timeout)
+        try:
+            self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if tls is not None:
+                self.s = tls.wrap_socket(self.s, server_hostname=host)
+            if auth is not None:
+                user, password = auth
+                r = self.cmd('AUTH', user, password) if user else self.cmd('AUTH', password)
+                if isinstance(r, RErr):
+                    raise AuthError('AUTH refused by %s:%s: %s' % (host, port, r.split(' ', 1)[0]))
+            self.s.settimeout(timeout)
+        except BaseException:
+            self.close()
+            raise
         self.on_wait = on_wait
+
+    def readable(self, timeout):
+        """Return True if a read has data in at most timeout seconds. TLS can hold data that select() does not see."""
+        if len(self.buf) > self.p or (isinstance(self.s, ssl.SSLSocket) and self.s.pending()):
+            return True
+        return bool(select.select([self.s], [], [], max(0.0, timeout))[0])
 
     def close(self):
         try:
@@ -52,7 +89,8 @@ class Conn:
     def _fill(self):
         if self.on_wait is not None:
             t0 = time.monotonic()
-            while not select.select([self.s], [], [], WAIT_STEP)[0]:
+            while not (isinstance(self.s, ssl.SSLSocket) and self.s.pending()) and \
+                    not select.select([self.s], [], [], WAIT_STEP)[0]:
                 self.on_wait(time.monotonic() - t0)
         d = self.s.recv(262144)
         if not d:

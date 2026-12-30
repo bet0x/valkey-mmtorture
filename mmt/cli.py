@@ -7,6 +7,8 @@
   mmtorture.py jepsen [options]         partitions, kills, pauses and clock skew in docker; history check
   mmtorture.py wan <scenario> <profile> [key=value ...] [options]
                                         WAN links (tc netem) in docker: steady, cut, restart, fullsync, flow
+  mmtorture.py remote status|load|check --inventory F [options]
+                                        load and check of nodes on other hosts (TLS, password)
   mmtorture.py check RUN                check the history of a jepsen run again
   mmtorture.py image --src TREE --tag T build the lab image of the jepsen and wan modes
   mmtorture.py tool <name> ...          helpers (report, keydiff, opsof, opsplit, ttlwatch, edgettl, opttl, aofgrep,
@@ -18,7 +20,7 @@ import argparse
 import os
 import sys
 
-MODES = ('torture', 'soak', 'jepsen', 'wan', 'check', 'image', 'tool')
+MODES = ('torture', 'soak', 'jepsen', 'wan', 'remote', 'check', 'image', 'tool')
 
 
 def main(argv, torture_main, port_min, port_max):
@@ -48,6 +50,9 @@ def main(argv, torture_main, port_min, port_max):
                                     formatter_class=argparse.RawDescriptionHelpFormatter)
         wan.add_args(p)
         return wan.run(p.parse_args(rest))
+    if mode == 'remote':
+        from . import remote
+        return remote.run(rest)
     if mode == 'check':
         from . import check
         p = argparse.ArgumentParser(prog='mmtorture.py check')

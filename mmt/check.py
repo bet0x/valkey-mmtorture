@@ -1,9 +1,11 @@
 # Copyright (c) 2026 Alberto Ferrer. MIT License, see LICENSE.
-"""The one checker of the soak, jepsen and wan modes.
+"""The checker of the soak, jepsen, wan and remote modes.
 
 - Digests: wait_converged() polls a probe until the nodes converge, and groups_equal() compares a value (mm_digest,
   DEBUG DIGEST) in groups of nodes that must have the same data.
 - History (check_history): registers (LWW), counters, lists and the key dumps of a recorded run (jepsen mode).
+- Data: dump_pipelined() reads all keys of a node. The history check of the remote mode is in remote_check.py: there,
+  the clocks of the nodes are measured, and not set by the harness.
 - Logs: the line patterns of a crash, a full sync and a warning (LOG_RULES) and scan_lines().
 """
 import bisect
@@ -11,6 +13,8 @@ import json
 import os
 import re
 import time
+
+from .common import RErr
 
 MARGIN = 0.005
 SKEW_LAG = 0.15
@@ -107,6 +111,48 @@ def dump_node(c):
         ttl = c.cmd('PTTL', k)
         out[k] = {'t': t, 'v': v, 'ttl': ttl if isinstance(ttl, int) and ttl >= 0 else -1}
     c.close()
+    return out
+
+
+def scan_keys(c, match=None):
+    """Return the set of the keys of the selected database."""
+    keys = set()
+    cur = '0'
+    while True:
+        r = c.cmd('SCAN', cur, *(('MATCH', match) if match else ()) + ('COUNT', 5000))
+        if not isinstance(r, list):
+            raise ConnectionError('SCAN: %s' % r)
+        cur = r[0]
+        keys.update(r[1])
+        if cur == '0':
+            return keys
+
+
+READERS = {'string': lambda k: ('GET', k), 'hash': lambda k: ('HGETALL', k), 'set': lambda k: ('SMEMBERS', k),
+           'list': lambda k: ('LRANGE', k, 0, -1), 'zset': lambda k: ('ZRANGE', k, 0, -1, 'WITHSCORES'),
+           'stream': lambda k: ('XRANGE', k, '-', '+')}
+
+
+def dump_pipelined(c, match=None, batch=200):
+    """Return all keys of a node as {key: (type, value, expire time in unix ms or -1)}. It uses pipelines, so a long
+    round trip costs little. A hash is a dict and a set is a sorted list. The value of an other type is its DUMP."""
+    out = {}
+    keys = sorted(scan_keys(c, match))
+    for i in range(0, len(keys), batch):
+        part = keys[i:i + batch]
+        r = c.pipe([x for k in part for x in (('TYPE', k), ('PEXPIRETIME', k))])
+        rows = [(k, r[2 * j], r[2 * j + 1]) for j, k in enumerate(part) if r[2 * j] != 'none']
+        vals = c.pipe([READERS.get(t, lambda k: ('DUMP', k))(k) for k, t, _ in rows])
+        for (k, t, x), v in zip(rows, vals):
+            if isinstance(v, RErr) or not isinstance(x, int):
+                raise ConnectionError('read of %s: %s %s' % (k, v, x))
+            if v is None or x == -2:
+                continue
+            if t == 'hash':
+                v = dict(zip(v[0::2], v[1::2]))
+            elif t == 'set':
+                v = sorted(v)
+            out[k] = (t, v, x)
     return out
 
 

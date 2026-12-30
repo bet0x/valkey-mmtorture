@@ -8,6 +8,7 @@ A load and check harness for Valkey multi-master (MM). It has one command line w
 | `soak` | Hours of sustained load on a local mesh or on two local MM clusters, with checks each 60 s, convergence checks, benign events (BGSAVE, BGREWRITEAOF, a kill of an MM link) and memory slopes. |
 | `jepsen` | Partitions, link delays, clock skew, kill, SIGTERM and SIGSTOP of nodes in Docker containers, with a history checker (registers, counters, lists). |
 | `wan` | 3 MM nodes and 1 plain replica in Docker, with `tc netem` on the peer links: steady load, a cut, a restart, a full sync with merge, flow control. |
+| `remote` | Nodes on other hosts, with TLS and a password: status, load on one site with a history of all writes, and a check that finds each lost write. It starts no node. |
 | `check` | Checks the history of a jepsen run again. |
 | `image` | Builds the Docker lab image of the `jepsen` and `wan` modes. |
 | `tool` | Helpers of the lab runs (reports, key diffs, op streams, TTL probes). |
@@ -63,6 +64,7 @@ mode. Verdicts:
 | `ERROR` | The setup or the harness failed |
 
 Exit codes of all modes: 0 `PASS` (and `CHECK`), 1 `FAIL`, 2 setup or config error, 3 internal error of the harness.
+Exception: `remote check` gives 4 for `CHECK`, because a doubtful case is not a pass.
 
 To also append the progress lines to a file, set `MMTORTURE_LOG=/path/to/file`. The lines of the `soak`, `jepsen` and
 `wan` modes have the tag in `MMTORTURE_TAG` (default `mmtorture`): `<time> <tag>: <text>`.
@@ -794,6 +796,128 @@ python3 mmtorture.py wan cut wan --tag m --dry-run
 
 Files of the run directory `runs/<scenario>-<profile>-<tag>/`: `summary.json` (all figures and the parameters),
 `summary.txt`, `samples.jsonl` (INFO fields and WAN bytes of each node each second), `<node>.log`.
+
+## Remote mode
+
+For multi-master nodes that run on other hosts, for example 3 regions with one node, one plain replica and one load host
+each. The mode starts no node and makes no fault. The operator makes the faults (a cut of the region link, a restart, a
+hard kill) while the load runs. The load continues and records what occurs.
+
+### Inventory
+
+```json
+{"tls": {"ca": "/etc/valkey/tls/ca.crt", "cert": "/etc/valkey/tls/client.crt", "key": "/etc/valkey/tls/client.key"},
+ "auth": {"user": "", "password_file": "/etc/valkey/password"},
+ "sites": [
+  {"name": "virginia", "region": "us-east-1", "node": {"host": "10.10.1.10", "port": 6379}, "replica": {"host": "10.10.2.10", "port": 6379}},
+  {"name": "ireland", "region": "eu-west-1", "node": {"host": "10.20.1.10", "port": 6379}, "replica": {"host": "10.20.2.10", "port": 6379}},
+  {"name": "tokyo", "region": "ap-northeast-1", "node": {"host": "10.30.1.10", "port": 6379}, "replica": {"host": "10.30.2.10", "port": 6379}}]}
+```
+
+- `tls`, `auth` and `replica` are optional. An empty `user` is the default user. A relative file name is relative to the
+  directory of the inventory.
+- The password is only in its file. It is not on a command line, in a log or in a result file.
+- The server must have a certificate of the CA. The name in the certificate is not compared with `host`, as in Valkey.
+  With `--tls-verify-host` it is.
+- Do the load with a user that can run the data commands and `INFO`, `TIME`, `SCAN` and `MULTIMASTER KEYINFO`.
+
+### Test with 3 sites
+
+All load hosts have the same inventory. Use a new run ID for each run.
+
+```
+# On one load host: all nodes must be GOOD.
+python3 mmtorture.py remote status --inventory /etc/valkey/inventory.json
+
+# At the same time, one command on each load host.
+python3 mmtorture.py remote load --inventory /etc/valkey/inventory.json --site virginia --run r1 --duration 600 --rate 500 --out runs
+python3 mmtorture.py remote load --inventory /etc/valkey/inventory.json --site ireland --run r1 --duration 600 --rate 500 --out runs
+python3 mmtorture.py remote load --inventory /etc/valkey/inventory.json --site tokyo --run r1 --duration 600 --rate 500 --out runs
+
+# After the end of the 3 loads: copy the 3 history files to one load host, then check.
+python3 mmtorture.py remote check --inventory /etc/valkey/inventory.json --out runs --history \
+    history-r1-virginia.tsv history-r1-ireland.tsv history-r1-tokyo.tsv
+```
+
+The history of a site is `runs/remote-load-<run>-<site>/history-<run>-<site>.tsv` (about 1.4 MB for each minute at 500
+commands/s). Give the histories of all sites that had a load. The check refuses to start if one is absent. Do not write
+to the nodes during the check, and do the check before the long TTLs end (`--ttl-long`, 24 h).
+
+| `remote` | Exit code 0 | 1 | 4 |
+|---|---|---|---|
+| `status` | All nodes and replicas are good | A node is down, or is not in sync | - |
+| `load` | The load ran to its end, also with errors | - | - |
+| `check` | `PASS` | `FAIL`: a lost write or a difference | `CHECK`: no loss is proven, but there is a doubtful case |
+
+All: 2 for a setup or usage error, 3 for an internal error.
+
+### What the load does
+
+It writes only to the node of its site. Each worker has one connection and one command at a time.
+
+| Key `mmt:<run>:...` | Data |
+|---|---|
+| `o`, `p`, `e`, `eh` | Strings and hashes with one writer in the full mesh: `SET` and `DEL`, long TTL, short TTL |
+| `oh`, `os`, `ol`, `ph` | Hashes, sets and lists with one writer, also `DEL` of the full key and a hash with a long TTL |
+| `c`, `t`, `x` | Strings that all sites write: `SET` and `DEL`, long TTL, short TTL |
+| `n`, `nh` | Counters that all sites write: `INCRBY`, `HINCRBY`, also negative increments |
+| `h` | Hashes that all sites write: fields that all sites write, and fields with one writer |
+| `s`, `l` | Sets and lists that all sites write: members with one writer, elements that are written one time |
+| `b` | One key for each site, for the visibility time |
+
+- The result of a write is OK, refused (an error such as `MMQUEUEFULL` or `LOADING`: the node did not run it) or not
+  known (`--op-timeout` ended, or the connection was lost). After a delete, a set member or a TTL of unknown result, the
+  worker writes the same element again. Thus the final state has no doubt.
+- Reads (`--reads`): the node must give the last OK write of a key with one writer.
+- The latency is measured on the load host. Behind a slow or stopped node, the load sends fewer commands: see
+  `not sent` in the summary.
+- The visibility time: the load host writes a number each 0.2 s and reads it at each other site each 10 ms, without a
+  wait for the replies. It uses only its own clock and takes the middle of each round trip as the time of the read.
+  The error is at most half a round trip plus 10 ms.
+- `summary.txt` and `summary.json` have the totals. `timeline.tsv` has one line for each second. The history also has
+  the events: lost connections, restarts, changes of `mm_status`, divergences that a node found.
+
+### What the check does
+
+1. It waits for the end of the short TTLs and for the convergence: each node `mm_status:ok` and in sync, the same
+   `mm_digest` on all nodes and replicas, and no replica behind (`--timeout`, 600 s). `mm_digest` also contains the
+   clocks of deleted keys. Each node removes them at its own time, so the wait can be 10 to 80 s after a load.
+2. It compares all keys of database 0 of all nodes and replicas: type, value and expire time. It also compares
+   `DEBUG DIGEST` if the nodes permit it.
+3. It examines each write with OK. The write is in the final state, or a newer write, a newer delete or the end of its
+   TTL explains why it is not. Else the write is lost.
+4. A counter must be the sum of all increments with OK, plus any part of the increments of unknown result.
+5. It also finds values that no write made, elements that are there twice, a wrong order of the list elements of one
+   worker and a wrong expire time.
+
+`problems.jsonl` has all lost writes, differences and doubtful cases.
+
+The clocks. The check says that a write is newer than another one only if one of these rules proves it:
+
+1. The same node made both writes, and the second one started after the OK of the first one.
+2. The exact clocks that the nodes gave to the writes. The load reads the clock of its write directly after the write
+   (`MULTIMASTER KEYINFO`). These are the clocks that the nodes compare, so the clocks of the load hosts do not matter.
+3. The range of the clock of a write. The load measures the clock of each node against its own clock each second, with
+   an error of at most one round trip. The two ranges must not overlap.
+
+If no rule proves the order, the write is doubtful. An exact clock that is not in its measured range proves nothing.
+The check reports the doubtful cases apart, and the verdict is then `CHECK`, not `PASS`. These are also doubtful: a
+history that is not complete (the load host stopped), a divergence that a node repaired, a read that did not give the
+last OK write.
+
+### Limits of the remote mode
+
+- A loss that a later write replaced is not visible in the final state. The reads of the keys with one writer find a part
+  of these cases.
+- A write with a short TTL is not examined after the end of its TTL.
+- With `appendfsync everysec`, a hard stop of a host can lose about 1 s of writes that got OK and did not reach another
+  node. The check reports them as lost, with the time until the restart. This is correct: the client had an OK.
+- A set member and a list element have one writer. Conflicts on the same set member, sorted sets, streams and cluster
+  mode are not in the load.
+- One load process sends a limited rate (Python, one CPU core; 4000 commands/s with 32
+  workers in a local test). If `OK/s` stays below `--rate` on a node that is not slow,
+  the load host is the limit. A site can have only one load for each run.
+- The check reads large histories in parts, but it keeps the data of all nodes in memory.
 
 ## Lab image
 
